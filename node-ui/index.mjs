@@ -32,7 +32,10 @@ const args = process.argv.slice(2);
 const valueOf = name => { const i = args.indexOf(name); return i < 0 ? '' : args[i + 1]; };
 const configPath = valueOf('--config') || (args.includes('--portable') ? path.join(root, 'terra-config.json') : path.join(process.env.LOCALAPPDATA || process.env.APPDATA || root, 'TerraRunner', 'terra-config.json'));
 const rule = chalk.gray('─'.repeat(78));
-const input = options => inquirer.prompt([{ type: 'input', name: 'value', ...options }]).then(answer => answer.value);
+const input = (options, signal) => {
+  const prompt = signal ? inquirer.createPromptModule({ signal }) : inquirer.prompt;
+  return prompt([{ type: 'input', name: 'value', ...options }]).then(answer => answer.value);
+};
 const secretInput = options => inquirer.prompt([{ type: 'password', name: 'value', mask: '*', ...options }]).then(answer => answer.value);
 const confirm = options => inquirer.prompt([{ type: 'confirm', name: 'value', ...options }]).then(answer => answer.value);
 const select = options => inquirer.prompt([{ type: 'list', name: 'value', ...options }]).then(answer => answer.value);
@@ -165,14 +168,22 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   const started = Date.now(); let iterationStarted = started; let stdout = ''; let stderr = ''; let stage = mode === 'continuous' ? 'Preparing Autopilot' : mode === 'dry-run' ? 'Preparing dry run' : 'Preparing iteration';
   let eventFile = ''; let eventLines = 0; let toolCount = 0; let checkCount = 0; let activity = ''; let iterationLabel = ''; let selectedTask = ''; let control = ''; let checkpoint = ''; let controlNotice = ''; let liveRoadmap = await readRoadmapProgress(project); let lastTask = ''; let lastCommit = null; const completedIterations = [];
   const interactive = Boolean(process.stdin.isTTY);
+  let quotaPrompt = null;
+  let quotaPromptController = null;
+  let runnerClosed = false;
+  const providerNotices = [];
   const controls = chalk.gray('Controls: [S] stop after this iteration  |  [X] emergency stop current iteration  |  [Ctrl+C] safe stop');
   const footer = new LiveFooter(process.stdout, controls);
   const status = new LiveStatusBlock(process.stdout, header.statusRow, 1);
   const liveHeader = new LiveHeaderBlock(process.stdout, header.liveHeaderRow);
   const spinnerFrames = ['-', '\\', '|', '/']; let frame = 0;
   const statusText = () => `${chalk.cyan(spinnerFrames[frame++ % spinnerFrames.length])} ${stage} · ${durationText(Date.now() - iterationStarted)}`;
-  const renderStatus = () => status.render(statusText(), checkpoint, completedIterations, controlNotice);
-  const renderHeader = () => liveHeader.render([...developmentHeaderRows({ project, profile, command: header.command, roadmap: liveRoadmap, limitText: limitSummary(profile), run: { elapsedSeconds: elapsedSecondsSince(started), lastTask, lastCommit } }), rule]);
+  const renderStatus = () => {
+    if (!quotaPromptController) status.render(statusText(), checkpoint, completedIterations, controlNotice);
+  };
+  const renderHeader = () => {
+    if (!quotaPromptController) liveHeader.render([...developmentHeaderRows({ project, profile, command: header.command, roadmap: liveRoadmap, limitText: limitSummary(profile), run: { elapsedSeconds: elapsedSecondsSince(started), lastTask, lastCommit } }), rule]);
+  };
   const footerAttached = footer.enabled;
   const statusAttached = status.enabled;
   const liveAttached = footerAttached && statusAttached;
@@ -180,12 +191,14 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   else { console.log(`  ${statusText()}`); console.log(`  ${controls}`); }
   const update = liveAttached ? setInterval(renderStatus, 180) : null;
   const headerUpdate = liveAttached ? setInterval(renderHeader, 1000) : null;
-  const onResize = () => { renderHeader(); renderStatus(); footer.render(); };
+  const onResize = () => { if (!quotaPromptController) { renderHeader(); renderStatus(); footer.render(); } };
   if (liveAttached) process.stdout.on('resize', onResize);
   const liveUpdate = setInterval(async () => {
     if (!eventFile) return;
+    const activeEvents = eventFile;
     try {
-      const lines = (await fs.readFile(eventFile, 'utf8')).split(/\r?\n/).filter(Boolean);
+      const lines = (await fs.readFile(activeEvents, 'utf8')).split(/\r?\n/).filter(Boolean);
+      if (eventFile !== activeEvents) return;
       for (const line of lines.slice(eventLines)) {
         try {
           const event = JSON.parse(line);
@@ -212,9 +225,36 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   };
   const onInput = data => { const key = String(data).toLowerCase(); if (key === 's' || key === '\u0003') void requestControl('stop'); if (key === 'x') void requestControl('abort'); };
   const onSigint = () => { void requestControl('stop'); };
-  if (interactive) { process.stdin.setRawMode?.(true); process.stdin.resume(); process.stdin.on('data', onInput); process.on('SIGINT', onSigint);
-  }
+  const attachControls = () => {
+    if (!interactive) return;
+    process.stdin.setRawMode?.(true); process.stdin.resume();
+    process.stdin.on('data', onInput); process.on('SIGINT', onSigint);
+  };
   const cleanupControls = () => { if (!interactive) return; process.stdin.off('data', onInput); process.off('SIGINT', onSigint); process.stdin.setRawMode?.(false); };
+  const requestFreshQuota = async detail => {
+    if (control || quotaPromptController || runnerClosed) return;
+    quotaPromptController = new AbortController();
+    cleanupControls();
+    liveHeader.clear(); status.clear(); footer.clear();
+    if (liveAttached) process.stdout.write('\x1b[?25h');
+    try {
+      const refreshed = await refreshSnapshotBeforeRun(settings, profile, { detail }, quotaPromptController.signal);
+      if (!refreshed && !runnerClosed) await requestControl('stop');
+    } catch (error) {
+      if (!runnerClosed) {
+        if (error?.name !== 'ExitPromptError') providerNotices.push(chalk.yellow('The provider quota could not be refreshed.'));
+        await requestControl('stop');
+      }
+    } finally {
+      quotaPromptController = null;
+      if (!runnerClosed) {
+        renderDevelopmentHeader(project, profile, header.command, liveRoadmap);
+        attachControls();
+        if (liveAttached) { process.stdout.write('\x1b[?25l'); onResize(); }
+      }
+    }
+  };
+  attachControls();
   try {
     const result = await new Promise((resolve, reject) => {
       const child = spawn(executable, runnerArgs, { cwd: root, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -234,9 +274,25 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
               if (event.type === 'project-branch-prepared') { checkpoint = `Work branch ${event.branch || 'configured branch'} ${event.action || 'prepared'}`; stage = 'Preparing Autopilot repository'; }
               if (event.type === 'provider-retry-waiting') { checkpoint = `Provider interrupted the response; retry ${event.attempt || 1}/${event.maximumAttempts || '?'}`; stage = `Waiting ${event.delaySeconds || '?'}s before provider retry`; }
               if (event.type === 'autopilot-task-deferred') { checkpoint = `${event.taskId || 'Task'} deferred: ${event.reason || 'no verified progress'}`; stage = 'Autopilot selecting another task'; }
-              if (event.type === 'autopilot-waiting') { checkpoint = event.reason || 'All tasks are cooling down'; stage = `Autopilot waiting ${event.delaySeconds || '?'}s before recovery`; }
+              if (event.type === 'autopilot-waiting') { iterationStarted = Date.now(); checkpoint = event.reason || 'All tasks are cooling down'; stage = `Autopilot waiting ${event.delaySeconds || '?'}s before recovery`; }
+              if (event.type === 'provider-quota-refresh-required') {
+                eventFile = '';
+                iterationStarted = Date.now();
+                stage = 'Autopilot paused for a fresh provider quota';
+                checkpoint = 'No development agent is running';
+                if (!quotaPromptController && !control) quotaPrompt = requestFreshQuota(event.detail || 'Enter the current provider observation.');
+              }
+              if (event.type === 'provider-quota-refreshed') {
+                iterationStarted = Date.now();
+                stage = 'Provider quota updated. Preparing next iteration';
+                checkpoint = '';
+              }
+              if (event.type === 'provider-quota-below-reserve') {
+                providerNotices.push(chalk.yellow(`Autopilot stopped: ${event.reason}`));
+              }
               if (event.type === 'autopilot-queue') { checkpoint = `Queue: ${event.ready || 0} ready, ${event.cooldown || 0} cooling down, ${event.recovering || 0} recovering`; stage = `Autopilot waiting ${event.nextAttemptSeconds || '?'}s before recovery`; }
               if (event.type === 'iteration-finished') {
+                eventFile = ''; activity = ''; iterationStarted = Date.now();
                 const completed = `${event.stoppedReason ? chalk.yellow('!') : chalk.green('✓')} ${completedIterationText(event)}`;
                 completedIterations.push(completed);
                 lastTask = (Array.isArray(event.completedTaskIds) && event.completedTaskIds.find(Boolean)) || selectedTask || event.taskId || lastTask;
@@ -256,7 +312,14 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
       };
       child.stdout.on('data', chunk => { const text = chunk.toString(); stdout += text; buffer += text; const lines = buffer.split(/\r?\n/); buffer = lines.pop(); lines.forEach(handleLine); });
       child.stderr.on('data', chunk => { stderr += chunk.toString(); });
-      child.once('error', reject); child.once('close', code => resolve({ code, stdout, stderr }));
+      child.once('error', error => {
+        runnerClosed = true; quotaPromptController?.abort(); reject(error);
+      });
+      child.once('close', async code => {
+        runnerClosed = true; quotaPromptController?.abort();
+        await quotaPrompt;
+        resolve({ code, stdout, stderr });
+      });
     });
     if (update) clearInterval(update); if (headerUpdate) clearInterval(headerUpdate); clearInterval(liveUpdate); cleanupControls(); if (liveAttached) process.stdout.off('resize', onResize); liveHeader.clear(); status.clear(); footer.clear(); if (liveAttached) process.stdout.write('\x1b[?25h'); clear();
     if (result.code === 0) console.log(chalk.green(`✓ Development run finished · ${durationText(Date.now() - started)}`));
@@ -264,6 +327,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
     const summaries = (await iterationSummariesSince(settings, project, configPath, started)).filter(summary => summary.id !== previousSummaryId);
     if (summaries.length) showRunOverview(summaries, settings, project);
     else if (result.code !== 0) showRunnerFailure(result.stderr || result.stdout);
+    for (const message of providerNotices) console.log(`  ${message}`);
     return result.code === 0;
   } catch (error) {
     if (update) clearInterval(update); if (headerUpdate) clearInterval(headerUpdate); clearInterval(liveUpdate); cleanupControls(); if (liveAttached) process.stdout.off('resize', onResize); liveHeader.clear(); status.clear(); footer.clear(); if (liveAttached) process.stdout.write('\x1b[?25h'); clear(); console.log(chalk.red(`x Development runner could not start: ${error.message}`)); return false;
@@ -386,19 +450,24 @@ async function configureOpenCodeCostEstimate(settings, profile) {
   } catch (error) { spinner.fail('Cost estimate was not enabled.'); console.log(chalk.red(error.message)); }
   return pause();
 }
-async function refreshSnapshotBeforeRun(settings, profile, reason) {
+async function refreshSnapshotBeforeRun(settings, profile, reason, signal) {
   header(settings);
   console.log(chalk.bold.cyan('PROVIDER SNAPSHOT REQUIRED'));
   console.log(chalk.gray('Enter the current provider-reported balance or quota to continue safely.'));
   console.log(`  ${chalk.yellow(reason.detail)}`);
   const current = profile.usageSource?.kind === 'snapshot' ? profile.usageSource : { unit: 'percent', remaining: null, reserve: 0, maxAgeMinutes: 120 };
   let unit = current.unit === 'usd' ? 'usd' : 'percent';
-  if (current.remaining == null) {
+  if (current.remaining == null && !signal) {
     unit = await pick('Snapshot unit', [{ name: 'Money remaining (USD)', value: 'usd' }, { name: 'Quota remaining (percent)', value: 'percent' }]);
     if (!unit) return false;
   }
   const label = unit === 'usd' ? 'Provider-reported remaining USD' : 'Provider-reported remaining percent';
-  const raw = await input({ message: label, default: current.remaining == null ? '' : String(current.remaining) });
+  const validate = value => {
+    const amount = numberValue(value, NaN);
+    if (String(value).trim() && Number.isFinite(amount) && (unit !== 'percent' || amount <= 100)) return true;
+    return unit === 'percent' ? 'Enter a number from 0 to 100.' : 'Enter a non-negative USD amount.';
+  };
+  const raw = await input({ message: signal ? `${label} (Ctrl+C to stop Autopilot)` : label, validate }, signal);
   const remaining = numberValue(raw, NaN);
   if (!Number.isFinite(remaining) || (unit === 'percent' && remaining > 100)) {
     console.log(chalk.yellow(unit === 'percent' ? 'Enter a number from 0 to 100.' : 'Enter a non-negative USD amount.'));
@@ -410,10 +479,10 @@ async function refreshSnapshotBeforeRun(settings, profile, reason) {
     await save(settings);
     const persisted = JSON.parse(await fs.readFile(configPath, 'utf8'));
     const saved = persisted.openCode?.profiles?.find(item => item.id === profile.id)?.usageSource;
-    if (!saved || Number(saved.remaining) !== remaining || saved.unit !== unit) throw new Error('The saved snapshot could not be verified.');
+    if (!saved || Number(saved.remaining) !== remaining || saved.unit !== unit || saved.observedAt !== profile.usageSource.observedAt) throw new Error('The saved snapshot could not be verified.');
   } catch (error) {
     console.log(chalk.red(`Snapshot was not saved: ${error.message}`));
-    await pause();
+    if (!signal) await pause();
     return false;
   }
   console.log(chalk.green(`Snapshot updated: ${remaining} ${unit === 'usd' ? 'USD' : '%'}.`));
@@ -608,6 +677,7 @@ async function runInMainWindow(settings, command, project, profile, maxIteration
   const args = ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'terra-runner.ps1'), '-Project', project.id, '-ProfileId', profile.id, '-Config', configPath];
   if (effectiveProfile.authStoreId) args.push('-AuthStoreId', effectiveProfile.authStoreId);
   if (command === 'dry-run') args.push('-DryRun'); else { args.push('-UiEvents', '-ClearControlFlags', command === 'continuous' ? '-Continuous' : '-Once'); if (command === 'continuous') args.push(maxIterations > 0 ? '-MaxIterations' : '-UnlimitedIterations', ...(maxIterations > 0 ? [String(maxIterations)] : [])); }
+  if (command === 'continuous' && profile.policy === 'oauth-managed' && snapshotRelevant && process.stdin.isTTY) args.push('-PromptForQuotaRefresh');
   const roadmap = await readRoadmapProgress(project);
   const header = renderDevelopmentHeader(project, profile, label, roadmap);
   await runWithTui(args, settings, project, profile, command, header); return pause();

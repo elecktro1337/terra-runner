@@ -62,6 +62,8 @@ A snapshot is a user-reported provider observation. It contains a unit (`usd` or
 
 For profiles using a snapshot guard, a main-window run, including dry run, fails closed when the snapshot is missing or stale. The UI asks for a fresh value immediately before that run rather than requiring manual JSON editing. Dispatcher instances do not read, write, or validate Terra budget or quota state.
 
+In interactive main-window Autopilot, an expired OAuth quota pauses the run and opens a prompt for the current provider-reported percentage. If the quota expires during a worker iteration, the guard stops that worker and Terra verifies repository state before prompting. A fresh value above the configured reserve resumes the same run. Ctrl+C cancels the prompt and stops Autopilot. A value at or below the reserve ends the run with the threshold reported. Unattended CLI runs exit with an actionable error when they need a new OAuth observation.
+
 For a continuous run, the Node UI always applies the selected profile's snapshot policy. The direct PowerShell CLI additionally exposes the explicit `-SkipProviderSnapshotGuard` switch for an intentional temporary override. It bypasses provider snapshot freshness and threshold checks only; it does not bypass Git, timeout, no-progress, error, or manual-stop safeguards.
 
 ## Optional local OpenCode cost estimate

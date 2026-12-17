@@ -41,8 +41,12 @@ param(
     [string]$AuthStoreId = '',
     [switch]$UnlimitedIterations,
     [switch]$SkipProviderSnapshotGuard,
+    [switch]$PromptForQuotaRefresh,
     [ValidateRange(0, 1000)][int]$MaxIterations = 0
 )
+class TerraQuotaRefreshRequired : System.Exception {
+    TerraQuotaRefreshRequired([string]$Message) : base($Message) {}
+}
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7+ is required. Run with pwsh.' }
@@ -601,6 +605,8 @@ function Wait-ForOpenCodeRecovery([string]$Executable, [string]$Directory, $Budg
             [void](Get-BudgetSnapshot $Executable $Directory $Budget $LogRoot)
             Write-Host 'OpenCode connection check succeeded. Retrying the interrupted iteration.'
             return $true
+        } catch [TerraQuotaRefreshRequired] {
+            return $null -ne (Wait-ForQuotaRefresh $_.Exception.Message)
         } catch {
             Write-Warning "OpenCode connection check failed: $($_.Exception.Message)"
         }
@@ -889,15 +895,16 @@ function New-ZeroUsage([string]$Scope) {
 function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Directory = '', $Budget = $null) {
     $quota = Read-Member $Account 'quota'
     if ($null -eq $quota -or -not [bool](Read-Member $quota 'configured')) {
-        throw 'Provider snapshot is not configured. Set a current balance or quota snapshot in Profiles before development.'
+        throw [TerraQuotaRefreshRequired]::new('Provider quota has no current observation. Enter a fresh observation before development.')
     }
     $remaining = Require-NonNegativeNumber (Read-Member $quota 'remaining') 'quota.remaining'
     $reserve = Require-NonNegativeNumber (Read-Member $quota 'reserve') 'quota.reserve'
-    $observed = ConvertTo-UtcTimestamp (Read-Member $quota 'observedAt') 'Provider snapshot has no valid observation time. Refresh it in Profiles.'
+    try { $observed = ConvertTo-UtcTimestamp (Read-Member $quota 'observedAt') 'Provider snapshot has no valid observation time.' }
+    catch { throw [TerraQuotaRefreshRequired]::new($_.Exception.Message) }
     $observedAt = $observed.ToString('o')
     $maxAge = Require-PositiveNumber (Read-Member $quota 'maxAgeMinutes') 'quota.maxAgeMinutes'
     $age = ([DateTimeOffset]::UtcNow - $observed.ToUniversalTime()).TotalMinutes
-    if ($age -lt -2 -or $age -gt $maxAge) { throw "Provider snapshot is stale ($([Math]::Round($age,1)) minutes). Refresh it in Profiles before development." }
+    if ($age -lt -2 -or $age -gt $maxAge) { throw [TerraQuotaRefreshRequired]::new("Provider snapshot is stale ($([Math]::Round($age,1)) minutes). Enter a fresh observation before development.") }
     $allTime = New-ZeroUsage 'all'; $reportedRemaining = $remaining; $estimatedSpend = $null
     if ([bool](Read-Member $quota 'trackOpenCodeCosts')) {
         $baseline = Require-NonNegativeNumber (Read-Member $quota 'costBaselineAllTimeUsd') 'quota.costBaselineAllTimeUsd'
@@ -907,6 +914,49 @@ function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Director
         $remaining = [Math]::Max(0.0, $remaining - $estimatedSpend)
     }
     return [pscustomobject]@{ Kind='quota'; Mode='quota'; Daily=(New-ZeroUsage 'day'); AllTime=$allTime; BalanceUSD=$null; BalanceSource=''; BalanceObservedAt=''; QuotaRemaining=$remaining; QuotaReportedRemaining=$reportedRemaining; QuotaEstimatedSpendUSD=$estimatedSpend; QuotaReserve=$reserve; QuotaUnit=[string](Read-Member $quota 'unit'); QuotaObservedAt=$observedAt }
+}
+function Wait-ForQuotaRefresh([string]$Reason) {
+    if (-not ($PromptForQuotaRefresh -and $Continuous -and $UiEvents -and $ProfileId -and -not $InstanceId)) {
+        throw [TerraQuotaRefreshRequired]::new($Reason)
+    }
+
+    $account = Get-ActiveOpenCodeAccount $cfg
+    $previous = $account.quota
+    $requestedAt = [DateTimeOffset]::UtcNow
+    Write-Host 'Autopilot paused: waiting for a fresh provider quota observation.'
+    Write-UiEvent 'provider-quota-refresh-required' @{ detail=$Reason }
+    while (-not ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $abortPath))) {
+        try {
+            $saved = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable -Depth 40
+            $matches = @((Read-Member (Read-Member $saved 'openCode') 'profiles') | Where-Object {
+                (Read-Member $_ 'id') -ceq $ProfileId -and (Read-Member $_ 'policy') -eq 'oauth-managed' -and
+                (Read-Member $_ 'provider') -ceq $account.provider -and (Read-Member $_ 'credentialId') -ceq $account.credentialId
+            })
+            if ($matches.Count -eq 1) {
+                $source = Read-Member $matches[0] 'usageSource'
+                $observed = ConvertTo-UtcTimestamp (Read-Member $source 'observedAt') 'Waiting for an updated observation.'
+                $unit = [string](Read-Member $source 'unit')
+                if ($observed -ge $requestedAt -and $unit -ceq $previous.unit) {
+                    $remaining = Require-NonNegativeNumber (Read-Member $source 'remaining') 'quota.remaining'
+                    if ($unit -eq 'percent' -and $remaining -gt 100) { throw 'Quota percentage exceeds 100.' }
+                    $candidate = [ordered]@{
+                        configured=$true; unit=$unit; remaining=$remaining; reserve=$previous.reserve
+                        observedAt=$observed.ToString('o'); maxAgeMinutes=$previous.maxAgeMinutes
+                        trackOpenCodeCosts=$previous.trackOpenCodeCosts
+                        costBaselineAllTimeUsd=$previous.costBaselineAllTimeUsd
+                        costBaselineObservedAt=$previous.costBaselineObservedAt
+                    }
+                    $account.quota = $candidate
+                    $snapshot = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot
+                    if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $abortPath)) { return $null }
+                    Write-UiEvent 'provider-quota-refreshed' @{}
+                    return $snapshot
+                }
+            }
+        } catch { $account.quota = $previous }
+        Start-Sleep -Seconds 1
+    }
+    return $null
 }
 function New-LocalSnapshot {
     return [pscustomobject]@{ Kind='local'; Mode='local'; Daily=(New-ZeroUsage 'day'); AllTime=(New-ZeroUsage 'all'); BalanceUSD=$null; BalanceSource=''; BalanceObservedAt=''; QuotaRemaining=$null; QuotaReportedRemaining=$null; QuotaEstimatedSpendUSD=$null; QuotaReserve=$null; QuotaUnit=''; QuotaObservedAt='' }
@@ -1548,7 +1598,11 @@ try {
         return
     }
     if ($null -ne $activeProxyRoute) { $proxyBridge = Start-TerraProxyBridge $activeProxyRoute; Write-Host "Proxy route enabled for this Terra run: $($proxyBridge.Display)" }
-    $initialUsage = if ($limitsEnabled) { Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot } else { New-UntrackedSnapshot }
+    try { $initialUsage = if ($limitsEnabled) { Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot } else { New-UntrackedSnapshot } }
+    catch [TerraQuotaRefreshRequired] {
+        $initialUsage = Wait-ForQuotaRefresh $_.Exception.Message
+        if ($null -eq $initialUsage) { return }
+    }
     if ($limitsEnabled) { Show-Usage $initialUsage $profileBudget } else { Write-Host 'Terra budget, quota, and snapshot controls are disabled for this dispatcher instance.' }
     Rotate-ProjectLogs $logsPath $cfg.logs
     Rotate-Reports $projectData $cfg.logs
@@ -1590,6 +1644,9 @@ try {
         }
         try {
             $usageBefore = if ($limitsEnabled) { Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot } else { New-UntrackedSnapshot }
+        } catch [TerraQuotaRefreshRequired] {
+            $usageBefore = Wait-ForQuotaRefresh $_.Exception.Message
+            if ($null -eq $usageBefore) { break }
         } catch {
             if (-not $Continuous) { throw }
             $waitResult = Wait-AutopilotDelay 300 $stopPath $abortPath 'waiting for provider usage or quota information to recover'
@@ -1602,6 +1659,10 @@ try {
             $budgetBlock = Get-BudgetStopReason $usageBefore $profileBudget $false
             if ($budgetBlock) {
                 Write-Host "Cannot start next iteration: $budgetBlock"
+                if ($usageBefore.Kind -eq 'quota' -and $PromptForQuotaRefresh) {
+                    Write-UiEvent 'provider-quota-below-reserve' @{ reason=$budgetBlock }
+                    break
+                }
                 if (-not $Continuous) { break }
                 $waitResult = Wait-AutopilotDelay 300 $stopPath $abortPath 'waiting for provider quota or budget to become available'
                 if ($waitResult) { break }
@@ -1683,6 +1744,9 @@ try {
                     $liveUsage = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot
                     $liveBlock = Get-BudgetStopReason $liveUsage $profileBudget $true
                     if ($liveBlock) { $termination = "budget-emergency-stop: $liveBlock"; break }
+                } catch [TerraQuotaRefreshRequired] {
+                    $termination = if ($Continuous) { 'provider-quota-refresh-required' } else { "budget-unverifiable: $($_.Exception.Message)" }
+                    break
                 } catch {
                     $termination = "budget-unverifiable: $($_.Exception.Message)"
                     break
@@ -1709,7 +1773,12 @@ try {
         }
         $usageAfter = $null
         $usageError = ''
-        if ($limitsEnabled) { try { $usageAfter = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot } catch { $usageError = $_.Exception.Message } } else { $usageAfter = New-UntrackedSnapshot }
+        $quotaExpiredAfterWorker = $false
+        if ($limitsEnabled) {
+            try { $usageAfter = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot }
+            catch [TerraQuotaRefreshRequired] { $usageError = $_.Exception.Message; $quotaExpiredAfterWorker = $true }
+            catch { $usageError = $_.Exception.Message }
+        } else { $usageAfter = New-UntrackedSnapshot }
         $headAfter = Get-Head $repo
         $doneAfter = Count-Completed $roadmap $taskIdPattern
         $eventErrors = 0
@@ -1744,7 +1813,7 @@ try {
         }
         $transientNetworkFailure = Test-TransientNetworkFailure $eventsPath $stderrPath
         $transientProviderFailure = if ($transientNetworkFailure) { $null } else { Get-TransientProviderFailure $eventsPath }
-        if ($transientNetworkFailure) { $termination = 'transient-tls-or-ssl-failure' }
+        if ($transientNetworkFailure -and $termination -ne 'provider-quota-refresh-required') { $termination = 'transient-tls-or-ssl-failure' }
         if ($eventErrors -gt 0 -and -not $termination) { $termination = "opencode-reported-$eventErrors-errors" }
         $maxToolErrors = if ($null -ne (Read-Member $cfg.execution 'maxToolErrorsPerIteration')) { [int]$cfg.execution.maxToolErrorsPerIteration } else { 15 }
         if ($toolErrors -gt $maxToolErrors -and -not $termination) { $termination = "too-many-tool-errors-$toolErrors" }
@@ -1840,6 +1909,8 @@ try {
             $completedAssignedTask = @($completedIds) -contains $plannedTask.Id
             if ($completedAssignedTask) {
                 Clear-AutopilotTask $autopilotState $plannedTask.Id
+            } elseif ($termination -eq 'provider-quota-refresh-required') {
+                Set-AutopilotTaskActive $autopilotState $plannedTask.Id
             } elseif (-not $autopilotSelectionMismatch -and -not $autopilotUnexpectedCompletion -and $implementationProgressNow -and $uncompletedImplementationIterations -lt $maxUncompletedImplementationIterations) {
                 Set-AutopilotTaskActive $autopilotState $plannedTask.Id
             } else {
@@ -1950,6 +2021,10 @@ try {
         Write-Host "Daily project report: $reportPath"
         Rotate-ProjectLogs $logsPath $cfg.logs
         Rotate-Reports $projectData $cfg.logs
+        if ($Continuous -and $termination -eq 'provider-quota-refresh-required') {
+            if ($doneAfter -eq $doneBefore) { $i-- }
+            continue
+        }
         if ($transientNetworkFailure) {
             if (-not (Wait-ForOpenCodeRecovery $openCode $repo $profileBudget $logRoot $limitsEnabled $transientRetryDelaySeconds $stopPath $abortPath)) {
                 Write-Host 'Network wait interrupted by Stop or Abort.'
@@ -1968,6 +2043,7 @@ try {
             continue
         }
         if ($null -eq $transientProviderFailure) { $transientProviderRetryCount = 0 }
+        if ($Continuous -and $quotaExpiredAfterWorker -and -not $termination -and $exitCode -eq 0) { continue }
         if ($Continuous -and -not $transientNetworkFailure -and -not $providerRetryIsSafe -and ($termination -or $exitCode -ne 0 -or $usageError)) {
             if ($termination -in @('manual-stop','manual-abort')) { break }
             if (-not $autopilotDeferred) {
@@ -1994,7 +2070,8 @@ catch {
     # Node side deliberately uses a redacted classification, not raw exception
     # text, because a command/provider can include sensitive environment data.
     $failureReason = 'runner-internal-error'
-    if ($_.Exception.Message -match 'not a git repository') { $failureReason = 'project-git-repository-required' }
+    if ($_.Exception -is [TerraQuotaRefreshRequired]) { $failureReason = 'provider-quota-refresh-required' }
+    elseif ($_.Exception.Message -match 'not a git repository') { $failureReason = 'project-git-repository-required' }
     Write-UiEvent 'runner-failed' @{ reason=$failureReason }
     Write-Error ("Terra Runner internal error: " + $_.Exception.Message)
     throw
