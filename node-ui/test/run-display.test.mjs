@@ -30,6 +30,15 @@ test('formats OAuth and local context without API budget assumptions', () => {
   assert.deepEqual(profileSnapshotSummary({ policy: 'local' }), { value: 'not applicable', age: '' });
 });
 
+test('formats snapshot age in hours once a full hour has elapsed', () => {
+  const observedAt = '2026-11-05T09:00:00.000Z';
+  const profile = { policy: 'oauth-managed', usageSource: { unit: 'percent', remaining: 96, observedAt } };
+  assert.equal(profileSnapshotSummary(profile, Date.parse('2026-11-05T09:59:59.000Z')).age, '59 min ago');
+  assert.equal(profileSnapshotSummary(profile, Date.parse('2026-11-05T10:00:00.000Z')).age, '1h 0m ago');
+  const rows = developmentHeaderRows({ project, profile, command: 'Start Autopilot', now: Date.parse('2026-11-05T14:21:30.000Z') });
+  assert.match(rows.join('\n'), /Snapshot.*96 %.*5h 21m ago/);
+});
+
 test('omits Terra-only snapshot and limit fields for a dispatcher instance', () => {
   const rows = developmentHeaderRows({ project, profile: { policy: 'api', model: 'openai/gpt', credentialLabel: 'OpenAI (API)', reasoningVariant: 'medium', usageSource: { remaining: 50 } }, command: 'One iteration', roadmap: { available: true, completed: 2, pending: 3, total: 5 }, includeTerraLimits: false }).join('\n');
   assert.match(rows, /40\.0%/);

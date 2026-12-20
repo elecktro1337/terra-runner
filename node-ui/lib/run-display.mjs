@@ -6,7 +6,10 @@ export function profileSnapshotSummary(profile = {}, now = Date.now()) {
   const unit = source.unit === 'usd' ? 'USD' : '%';
   const value = source.remaining == null ? 'snapshot required' : `${source.remaining} ${unit}`;
   const observed = Date.parse(source.observedAt || '');
-  const age = Number.isFinite(observed) ? `${Math.max(0, (now - observed) / 60000).toFixed(0)} min ago` : 'not recorded';
+  if (!Number.isFinite(observed)) return { value, age: 'not recorded' };
+  const minutes = Math.max(0, Math.floor((now - observed) / 60000));
+  const hours = Math.floor(minutes / 60);
+  const age = hours ? `${hours}h ${minutes % 60}m ago` : `${minutes} min ago`;
   return { value, age };
 }
 function durationText(seconds) {

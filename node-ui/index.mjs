@@ -180,6 +180,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   let quotaPromptController = null;
   let runnerClosed = false;
   let roadmapBlockers = [];
+  let quotaNotice = '';
   const providerNotices = [];
   const controls = chalk.gray('Controls: [S] stop after this iteration  |  [X] emergency stop current iteration  |  [Ctrl+C] safe stop');
   const footer = new LiveFooter(process.stdout, controls);
@@ -188,7 +189,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   const spinnerFrames = ['-', '\\', '|', '/']; let frame = 0;
   const statusText = () => `${chalk.cyan(spinnerFrames[frame++ % spinnerFrames.length])} ${stage} · ${durationText(Date.now() - iterationStarted)}`;
   const renderStatus = () => {
-    if (!quotaPromptController) status.render(statusText(), checkpoint, roadmapBlockers.length ? roadmapBlockers : completedIterations, controlNotice);
+    if (!quotaPromptController) status.render(statusText(), checkpoint, roadmapBlockers.length ? roadmapBlockers : completedIterations, controlNotice || quotaNotice);
   };
   const renderHeader = () => {
     if (!quotaPromptController) liveHeader.render([...developmentHeaderRows({ project, profile, command: header.command, roadmap: liveRoadmap, limitText: limitSummary(profile), run: { elapsedSeconds: elapsedSecondsSince(started), lastTask, lastCommit } }), rule]);
@@ -288,12 +289,14 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
               if (event.type === 'autopilot-waiting') { iterationStarted = Date.now(); checkpoint = roadmapBlockers.length ? `${roadmapBlockers.length} blocked` : event.reason || 'All tasks are cooling down'; stage = `Autopilot checks again in ${event.delaySeconds || '?'}s`; }
               if (event.type === 'provider-quota-refresh-required') {
                 eventFile = '';
+                quotaNotice = '';
                 iterationStarted = Date.now();
                 stage = 'Autopilot paused for a fresh provider quota';
                 checkpoint = 'No development agent is running';
                 if (!quotaPromptController && !control) quotaPrompt = requestFreshQuota(event);
               }
               if (event.type === 'provider-quota-refreshed') {
+                quotaNotice = '';
                 iterationStarted = Date.now();
                 stage = 'Provider quota updated. Preparing next iteration';
                 checkpoint = '';
@@ -301,9 +304,10 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
               if (event.type === 'provider-quota-refresh-deferred') {
                 iterationStarted = Date.now();
                 stage = 'Autopilot resumed using the last reported quota';
-                checkpoint = `Last reported quota: ${event.remaining}%`;
-                providerNotices.push(chalk.yellow(`Autopilot resumed after the quota prompt timed out. Last reported quota: ${event.remaining}%.`));
+                checkpoint = '';
+                quotaNotice = chalk.yellow(`Quota prompt timed out. Using last reported quota (${event.remaining}%).`);
                 quotaPromptController?.abort();
+                if (liveAttached) renderStatus(); else console.log(`  ${quotaNotice}`);
               }
               if (event.type === 'provider-quota-below-reserve') {
                 providerNotices.push(chalk.yellow(`Autopilot stopped: ${event.reason}`));
