@@ -17,21 +17,13 @@ Finished, failed, stopped, aborted, and orphaned instance manifests are disposab
 
 There is no global selected project or profile. Legacy `activeProjectId`, active profile/account fields, global model/budget/reasoning values and `projects[].defaultProfileId` are removed on save; Development explicitly selects a project and profile for each launch.
 
-Cloud profiles remain global non-secret templates and retain their source
-`authStoreId`. At the first Development launch for a project, Terra creates a
-stable project-managed store under `opencode-stores/<project-store-id>/opencode.db`.
-Before every later cloud launch it refreshes just the selected provider from
-the profile source by piping `opencode auth export <provider>` directly into
-`opencode auth import`. The export is never buffered by Terra, added to an
-argument, configuration, log, error message, or temporary secret file.
+Cloud profiles retain their source `authStoreId`. API profiles use the project's managed `opencode.db`. OAuth profiles use a separate database per project and credential under the same managed directory. The account picker reads the standalone source. An account visible only to the OpenCode background service must be reconnected in **System → OpenCode authentication storages** before Terra can use it.
 
-The target DB is selected only for the runner and its worker through
-`OPENCODE_DB`. Project-managed stores are diagnostic read-only entries in
-System: they cannot be selected for login, linked to a profile, or manually
-edited. Local profiles do not create a managed store. Existing profiles remain
-on `legacy-shared` after migration; the first cloud launch performs the copy
-without a manual re-login. If the source credential no longer exists, reconnect
-that profile through normal OpenCode authentication and launch again.
+For OAuth, Terra uses OpenCode's standalone export and import with a temporary staging database. It removes the other copied rows from staging before importing the selected credential into the runtime database. The source accounts are untouched. The export stream goes directly between OpenCode processes. Terra's SQLite checks read credential IDs and active flags only. OAuth verification requires Node.js 22.13 or later with `node:sqlite`.
+
+Before each model iteration, Terra checks that OpenCode reports the expected database and only the selected OAuth credential, with its active flag set. The worker uses `--standalone` and that same `OPENCODE_DB`. The runner excludes inherited OpenAI and OpenCode API keys from OAuth launches. Verification failure blocks launch. Authentication rejection or billable usage reported during an OAuth iteration terminates the run.
+
+Project-managed stores are diagnostic read-only entries in System. Local profiles use no managed store. Existing source stores remain available for login and profile selection.
 
 Removing an inactive project configuration also permanently removes only that
 project's managed DB and bootstrap lock. Project removal is refused while an

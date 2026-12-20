@@ -19,7 +19,7 @@ import { selectedRoadmapTaskFromEvent } from './lib/task-selection.mjs';
 import { developmentHeaderRows, elapsedSecondsSince } from './lib/run-display.mjs';
 import { readRoadmapProgress } from './lib/roadmap.mjs';
 import { instanceTerminalLauncher } from './lib/instance-launcher.mjs';
-import { ensureProjectAuthStore, isProjectManagedStore, readOpenCodeAuthAccounts, removeProjectAuthStore } from './lib/project-auth-stores.mjs';
+import { ensureProjectAuthStore, isProjectManagedStore, readOpenCodeAuthAccounts, registerProjectManagedStore, removeProjectAuthStore } from './lib/project-auth-stores.mjs';
 import { completedIterationText } from './lib/iteration-history.mjs';
 import { instanceActivityText } from './lib/instance-display.mjs';
 import { instancePage } from './lib/instance-pagination.mjs';
@@ -143,6 +143,9 @@ function showRunnerFailure(output) {
   } else if (/local and remote branch heads differ/i.test(text)) {
     reason = 'The local Git branch does not match the configured remote branch.';
     action = 'Review the branch and resolve the pending push or pull before starting again.';
+  } else if (/OAuth verification failed|OAuth-only OpenCode database|OAuth source store|OAuth requires a resolved|billable usage during an OAuth run|provider rejected the selected OAuth login/i.test(text)) {
+    reason = 'The selected OpenCode OAuth login could not be verified safely.';
+    action = 'Check the account in Models and accounts. OAuth verification requires Node.js 22.13+.';
   } else if (/snapshot is stale|snapshot is not configured/i.test(text)) {
     reason = 'The provider balance or quota snapshot is missing or no longer current.';
     action = 'Start the run again and enter an updated provider snapshot when prompted.';
@@ -350,18 +353,18 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
 async function load() { try { const settings = JSON.parse(await fs.readFile(configPath, 'utf8')); settings.openCode ||= { accounts: [] }; settings.openCode.accounts ||= []; migrateProfiles(settings); normalizeProjects(settings); normalizeRuntime(settings); normalizeProxy(settings); return settings; } catch (error) { throw new Error(`Cannot load ${configPath}. Run the setup wizard once or pass --config <file>. ${error.message}`); } }
 async function save(settings) { settings.schemaVersion = 12; migrateProfiles(settings); normalizeProjects(settings); normalizeRuntime(settings); normalizeProxy(settings); await fs.mkdir(path.dirname(configPath), { recursive: true }); const temp = `${configPath}.${process.pid}.tmp`; await fs.writeFile(temp, `${JSON.stringify(settings, null, 2)}\n`, 'utf8'); await fs.rename(temp, configPath); }
 function parseModels(text) { return [...new Set(text.split(/\r?\n/).map(v => v.trim()).filter(v => /^[a-z0-9_.-]+\/.+/i.test(v)))]; }
-function storeEnvironment(storeId) { return storeId && storeId !== 'legacy-shared' ? { OPENCODE_DB: authStorePath(configPath, storeId) } : null; }
+function storeEnvironment(storeId) { return { OPENCODE_DB: storeId && storeId !== 'legacy-shared' ? authStorePath(configPath, storeId) : undefined }; }
 function authStore(settings, id) { return (settings.openCode?.stores || []).find(store => store.id === id) || null; }
 async function readOpenCodeAccounts(executable, env = null, standalone = false) {
   return readOpenCodeAuthAccounts({ executable: await resolveCommand(executable), cwd: root, env, standalone });
 }
 async function readOpenCodeModels(executable, env) {
-  return parseModels(await execute(executable, ['models'], root, false, env));
+  return parseModels(await execute(executable, ['--standalone', 'models'], root, false, env));
 }
 async function refreshOpenCode(settings, storeId = 'legacy-shared') {
   const spinner = ora('Reading OpenCode accounts and models…').start();
   try {
-    const executable = settings.openCodeCommand || 'opencode'; const env = storeEnvironment(storeId); const accounts = await readOpenCodeAccounts(executable, env);
+    const executable = settings.openCodeCommand || 'opencode'; const env = storeEnvironment(storeId); const accounts = (await readOpenCodeAccounts(executable, env, true)).filter(account => account.connectionType === 'credential');
     const models = await readOpenCodeModels(executable, env); if (storeId === 'legacy-shared') settings.openCode.accounts = [...accounts, ...settings.openCode.accounts.filter(account => account.authMethod === 'local')];
     spinner.succeed(`OpenCode refreshed: ${accounts.length} account(s), ${models.length} model(s).`); return { accounts, models };
   } catch (error) { spinner.fail('OpenCode refresh failed.'); throw error; }
@@ -567,7 +570,7 @@ async function configureType(settings, profile) {
   else {
     const storeId = await pickAuthStore(settings, profile.authStoreId); if (!storeId) return;
     let inventory; try { inventory = await refreshOpenCode(settings, storeId); } catch (error) { console.log(chalk.red(error.message)); return pause(); }
-    const accounts = inventory.accounts.filter(account => account.provider.toLowerCase() === profile.provider); if (!accounts.length) { console.log(chalk.yellow(`No ${profile.provider} OpenCode credential is available.`)); return pause(); }
+    const accounts = inventory.accounts.filter(account => account.provider.toLowerCase() === profile.provider && (account.authMethod === 'oauth') === (policy === 'oauth-managed')); if (!accounts.length) { console.log(chalk.yellow(`No ${profile.provider} credential matches the selected profile type.`)); return pause(); }
     const id = await pick('Credential', accounts.map(account => ({ name: `${account.label}  ${chalk.gray(`[${account.authMethod || 'unknown'}]`)}`, value: account.id }))); if (!id) return;
     const account = accounts.find(item => item.id === id);
     if (profile.usageSource?.kind === 'snapshot' && (profile.credentialId !== account.credentialId || profile.authStoreId !== storeId)) {
@@ -665,7 +668,7 @@ async function authStoresMenu(settings) {
       { name: 'Authenticate / add OpenCode account', value: 'login' }, { name: 'Refresh accounts and models', value: 'refresh' },
       ...(store.kind === 'legacy-shared' ? [] : [{ name: chalk.yellow('Unlink from Terra configuration (credentials stay on disk)'), value: 'unlink' }])
     ]);
-    if (action === 'login') { try { if (store.kind !== 'legacy-shared') await fs.mkdir(path.dirname(authStorePath(configPath, store.id)), { recursive: true }); await execute(settings.openCodeCommand || 'opencode', ['auth', 'login'], root, true, storeEnvironment(store.id)); } catch (error) { console.log(chalk.red(error.message)); } await pause(); }
+    if (action === 'login') { try { if (store.kind !== 'legacy-shared') await fs.mkdir(path.dirname(authStorePath(configPath, store.id)), { recursive: true }); await execute(settings.openCodeCommand || 'opencode', ['--standalone', 'auth', 'login'], root, true, storeEnvironment(store.id)); } catch (error) { console.log(chalk.red(error.message)); } await pause(); }
     if (action === 'refresh') { try { await refreshOpenCode(settings, store.id); console.log(chalk.green('Storage refreshed.')); } catch (error) { console.log(chalk.red(error.message)); } await pause(); }
     if (action === 'unlink' && await yesNo(`Unlink '${store.name}'? Existing profiles using it must be reassigned first.`)) { if ((settings.openCode.profiles || []).some(profile => profile.authStoreId === store.id)) { console.log(chalk.yellow('Reassign or remove the profiles using it first.')); await pause(); } else { settings.openCode.stores = allStores.filter(item => item.id !== store.id); await save(settings); } }
   }
@@ -704,6 +707,11 @@ async function chooseDevelopmentLaunch(settings, command) {
 async function chooseDevelopmentTarget() { return pick('Run mode', [{ name: 'Main window — limits and live control', value: 'main' }, { name: 'Dispatcher instance — separate terminal, no Terra limits', value: 'instance' }]); }
 async function prepareProjectProfile(settings, project, profile) {
   if (profile.policy === 'local') return { ...profile, authStoreId: '' };
+  if (profile.policy === 'oauth-managed') {
+    registerProjectManagedStore(settings, project);
+    await save(settings);
+    return { ...profile };
+  }
   const spinner = ora(`Preparing private OpenCode storage for '${project.id}'…`).start();
   try {
     const executable = await resolveCommand(settings.openCodeCommand || 'opencode');
@@ -743,7 +751,7 @@ async function runInMainWindow(settings, command, project, profile, maxIteration
   try { effectiveProfile = await prepareProjectProfile(settings, project, profile); }
   catch (error) { console.log(chalk.red(error.message)); return pause(); }
   const args = ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'terra-runner.ps1'), '-Project', project.id, '-ProfileId', profile.id, '-Config', configPath];
-  if (effectiveProfile.authStoreId) args.push('-AuthStoreId', effectiveProfile.authStoreId);
+  if (effectiveProfile.authStoreId && profile.policy !== 'oauth-managed') args.push('-AuthStoreId', effectiveProfile.authStoreId);
   if (allowInteractiveTasks) args.push('-AllowInteractiveTasks');
   if (command === 'dry-run') args.push('-DryRun'); else { args.push('-UiEvents', '-ClearControlFlags', command === 'continuous' ? '-Continuous' : '-Once'); if (command === 'continuous') args.push(maxIterations > 0 ? '-MaxIterations' : '-UnlimitedIterations', ...(maxIterations > 0 ? [String(maxIterations)] : [])); }
   if (command === 'continuous' && profile.policy === 'oauth-managed' && snapshotRelevant && process.stdin.isTTY) args.push('-PromptForQuotaRefresh');

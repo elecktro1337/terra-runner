@@ -3,9 +3,20 @@
 param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)
 $ErrorActionPreference = 'Stop'
 if ($Rest.Count -eq 0) { exit 2 }
+$standalone = $Rest[0] -eq '--standalone'
+if ($standalone) { $Rest = @($Rest | Select-Object -Skip 1) }
 $cmd = $Rest[0]
 if ($env:TERRA_MOCK_CALL_LOG) {
     [System.IO.File]::AppendAllText($env:TERRA_MOCK_CALL_LOG,($Rest -join ' ') + "`n",[System.Text.UTF8Encoding]::new($false))
+}
+if ($env:TERRA_MOCK_SOURCE_DB -and $cmd -in @('auth','debug')) {
+    $authMock = Join-Path $PSScriptRoot 'mock-oauth-accounts.mjs'
+    if ($cmd -eq 'debug') { & node --no-warnings $authMock @Rest; exit $LASTEXITCODE }
+    if (-not $standalone) { exit 2 }
+    if ($Rest[0] -eq 'auth' -and $Rest[1] -eq 'import') {
+        [Console]::In.ReadToEnd() | & node --no-warnings $authMock '--standalone' @Rest
+    } else { & node --no-warnings $authMock '--standalone' @Rest }
+    exit $LASTEXITCODE
 }
 if ($cmd -eq 'auth') {
     if ($Rest.Count -ge 3 -and $Rest[1] -eq 'list' -and $Rest -contains '--format') {
@@ -120,7 +131,8 @@ if ($cmd -eq 'run') {
         & git -C $repo push origin codex/terra 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { exit 3 }
     }
-    '{"type":"step_finish","part":{"id":"prt_mock","cost":0.01,"tokens":{"input":20,"output":40}}}'
+    $cost = if ($env:TERRA_MOCK_SOURCE_DB -and $env:TERRA_MOCK_OAUTH_BILLED -ne '1') { '0' } else { '0.01' }
+    ('{"type":"step_finish","part":{"id":"prt_mock","cost":' + $cost + ',"tokens":{"input":20,"output":40}}}')
     '{"type":"tool_use","part":{"id":"call_recovered","tool":"read","state":{"status":"error"}}}'
     '{"type":"text","part":{"text":"╨Т╤Б╨╡"}}'
     '{"type":"text","part":{"text":"Mock iteration completed"}}'

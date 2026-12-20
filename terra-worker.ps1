@@ -67,11 +67,12 @@ Read the assigned task and the relevant project files. Use read-only inspection 
         $projectInstructions.Trim(),
         $harnessContext
     ) -join "`n"
-    $arguments = @('run', '--agent', $Agent, '--format', 'json')
-    if (-not $PlanningOnly) { $arguments += '--auto' }
+    $arguments = @()
     if ($Standalone -or $ProxyUrl -or $PlanningOnly) {
         $arguments += '--standalone'
     }
+    $arguments += @('run', '--agent', $Agent, '--format', 'json')
+    if (-not $PlanningOnly) { $arguments += '--auto' }
     if ($ProxyUrl) {
         $env:HTTP_PROXY=$ProxyUrl; $env:HTTPS_PROXY=$ProxyUrl; $env:http_proxy=$ProxyUrl; $env:https_proxy=$ProxyUrl
         $env:NO_PROXY=$NoProxy; $env:no_proxy=$NoProxy

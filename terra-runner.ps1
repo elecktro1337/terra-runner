@@ -49,6 +49,9 @@ param(
 class TerraQuotaRefreshRequired : System.Exception {
     TerraQuotaRefreshRequired([string]$Message) : base($Message) {}
 }
+class TerraOAuthVerificationFailed : System.Exception {
+    TerraOAuthVerificationFailed([string]$Message) : base($Message) {}
+}
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7+ is required. Run with pwsh.' }
@@ -61,6 +64,7 @@ try { [Console]::OutputEncoding = $Utf8NoBom } catch { }
 try { [Console]::InputEncoding = $Utf8NoBom } catch { }
 $Invariant = [System.Globalization.CultureInfo]::InvariantCulture
 $script:quotaRefreshDeferredUntil = [DateTimeOffset]::MinValue
+$script:openCodeStandalone = [bool]($ProfileId -or $InstanceId)
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Import-Module (Join-Path $ScriptDir 'terra-core.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path $ScriptDir 'terra-roadmap.psm1') -Force -ErrorAction Stop
@@ -251,6 +255,16 @@ function Invoke-Cli([string]$Executable, [string[]]$Arguments, [string]$Director
     finally { Pop-Location }
     if ($exitCode -ne 0) { throw "Command '$Executable $($Arguments -join ' ')' failed (exit $exitCode): $($lines -join ' ')" }
     return [string]::Join("`n", [string[]]@($lines))
+}
+function Invoke-OpenCode([string]$Executable, [string[]]$Arguments, [string]$Directory) {
+    if ($script:openCodeStandalone) { $Arguments = @('--standalone') + $Arguments }
+    return Invoke-Cli $Executable $Arguments $Directory
+}
+function Invoke-TerraOAuthTool([string]$Action, [string[]]$Paths) {
+    $tool = Join-Path $ScriptDir 'node-ui/lib/oauth-runtime.mjs'
+    $arguments = @('--no-warnings',$tool,$Action,$resolvedOpenCode,$activeOpenCodeAccount.provider,$activeOpenCodeAccount.credentialId) + $Paths
+    try { return (Invoke-Cli 'node' $arguments $repo).Trim() }
+    catch { throw [TerraOAuthVerificationFailed]::new('OAuth verification failed. Confirm the selected account in standalone OpenCode and use Node.js 22.13 or later. No model was started for this attempt.') }
 }
 function Get-Usage([string]$Executable, [string]$Directory, $Settings, [string]$Scope = 'day') {
     $usageArgs = if ($Scope -eq 'all') { @('stats','--all','--json') }
@@ -1086,7 +1100,20 @@ function Switch-OpenCodeAccount([string]$Executable, $Account, [string]$Director
     if ([string](Read-Member $Account 'usageKind') -eq 'local') { return }
     $provider = [string](Read-Member $Account 'provider'); $credential = [string](Read-Member $Account 'credentialId')
     if (-not $provider -or -not $credential) { throw 'The selected OpenCode account has no provider or credential ID.' }
-    [void](Invoke-Cli $Executable @('auth','switch',$provider,$credential) $Directory)
+    [void](Invoke-OpenCode $Executable @('auth','switch',$provider,$credential) $Directory)
+}
+function Test-OAuthWorkerCharge([string]$EventsFile) {
+    $stream = [IO.File]::Open($EventsFile,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+    $reader = [IO.StreamReader]::new($stream)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if ($line -notmatch '"type"\s*:\s*"step_finish"') { continue }
+            try { $event = ConvertFrom-Json -InputObject $line -AsHashtable } catch { continue }
+            $cost = Read-Member (Read-Member $event 'part') 'cost'
+            if ($cost -is [ValueType] -and [double]$cost -gt 0) { return $true }
+        }
+    } finally { $reader.Dispose() }
+    return $false
 }
 function Get-BalanceStatePath([string]$Root, $Settings) {
     $id = [string](Read-Member $Settings 'id')
@@ -1433,6 +1460,8 @@ $runtimeRoot = Join-Path (Split-Path -Parent $Config) 'runtime'
 $requiresProjectInstructions = [bool]($Once -or $Continuous -or $DryRun)
 $projectInstructions = $null
 $instance = $null
+$profile = $null
+$configuredStores = Read-Member (Read-Member $cfg 'openCode') 'stores'
 $limitsEnabled = -not [bool]$InstanceId
 $requiresExplicitProfile = -not $InstanceId -and ($Once -or $Continuous -or $DryRun -or $Status -or $hasSetBalance)
 if ([int]$cfg.schemaVersion -ge 9 -and $requiresExplicitProfile -and [string]::IsNullOrWhiteSpace($ProfileId)) {
@@ -1479,7 +1508,7 @@ if ($InstanceId -or $ProfileId) {
     $route = Read-Member $instance 'proxyRoute'
     if ($null -ne $route) { $cfg.proxy = [ordered]@{ activeRouteId=[string](Read-Member $route 'id'); routes=@($route) } }
     $storeId = if ($InstanceId -or [string]::IsNullOrWhiteSpace($AuthStoreId)) { [string](Read-Member $profile 'authStoreId') } else { $AuthStoreId }
-    if ($storeId -and $storeId -ne 'legacy-shared') {
+    if ($policy -ne 'oauth-managed' -and $storeId -and $storeId -ne 'legacy-shared') {
         if ($storeId -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') { throw 'Unsafe OpenCode auth store ID.' }
         $storeDb = Join-Path (Join-Path (Join-Path (Split-Path -Parent $Config) 'opencode-stores') $storeId) 'opencode.db'
         if (-not ($Stop -or $Abort -or $ClearStop -or $ClearControlFlags)) {
@@ -1544,6 +1573,7 @@ if ($Report) {
 
 $usageKind = Get-OpenCodeUsageKind $cfg
 $activeOpenCodeAccount = Get-ActiveOpenCodeAccount $cfg
+$oauthRun = (Read-Member $activeOpenCodeAccount 'authMethod') -eq 'oauth'
 $profileBudget = Read-Member $cfg 'budget'
 if ($limitsEnabled -and $usageKind -eq 'balance' -and $null -eq $profileBudget) {
     throw "The selected profile is missing its API limit policy. Edit the profile before development."
@@ -1629,6 +1659,7 @@ Ensure-Directory (Split-Path -Parent $projectLockPath)
 $lock = $null
 $activeChild = $null
 $proxyBridge = $null
+$savedOAuthEnvironment = @{}
 try {
     try {
         $lock = [System.IO.File]::Open($projectLockPath,[System.IO.FileMode]::OpenOrCreate,
@@ -1700,19 +1731,45 @@ try {
     foreach ($f in @($promptFile,$workerFile)) {
         if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Runner file is missing: $f" }
     }
-    if (-not (Get-Command -Name $openCode -ErrorAction SilentlyContinue)) {
+    $openCodeCommandInfo = Get-Command -Name $openCode -ErrorAction SilentlyContinue
+    if ($null -eq $openCodeCommandInfo) {
         throw "OpenCode command '$openCode' not found. Install OpenCode and make it available in PATH."
     }
+    if ($oauthRun) {
+        $resolvedOpenCode = $openCodeCommandInfo.Source
+        if (-not [IO.Path]::IsPathFullyQualified($resolvedOpenCode) -or
+            ([string]$cfg.model -split '/',2)[0] -cne $activeOpenCodeAccount.provider) {
+            throw [TerraOAuthVerificationFailed]::new('OAuth requires a resolved OpenCode executable and a model from the selected account provider.')
+        }
+        $openCode = $resolvedOpenCode
+        $script:openCodeStandalone = $true
+        foreach ($variable in 'OPENCODE_DB','OPENAI_API_KEY','OPENCODE_API_KEY','OPENCODE_SERVER','OPENCODE_SERVER_URL') {
+            $savedOAuthEnvironment[$variable] = [Environment]::GetEnvironmentVariable($variable)
+            Remove-Item -LiteralPath "Env:$variable" -ErrorAction SilentlyContinue
+        }
+        $sourceStore = [string](Read-Member $profile 'authStoreId')
+        $managedStore = @($configuredStores | Where-Object { (Read-Member $_ 'kind') -eq 'project-managed' -and (Read-Member $_ 'projectId') -ceq $Project } | Select-Object -First 1)
+        $managedId = if ($managedStore.Count) { [string](Read-Member $managedStore[0] 'id') } else { '' }
+        if ($sourceStore -and $sourceStore -ne 'legacy-shared' -and $sourceStore -ne $managedId -and
+            -not ($configuredStores | Where-Object { (Read-Member $_ 'id') -ceq $sourceStore -and (Read-Member $_ 'kind') -eq 'isolated' })) {
+            throw [TerraOAuthVerificationFailed]::new('The selected OAuth source store is unavailable.')
+        }
+        $env:OPENCODE_DB = Invoke-TerraOAuthTool 'prepare' @($Config,$Project,$managedId,$sourceStore)
+        if (-not [IO.Path]::IsPathFullyQualified($env:OPENCODE_DB) -or -not (Test-Path -LiteralPath $env:OPENCODE_DB -PathType Leaf)) {
+            throw [TerraOAuthVerificationFailed]::new('The OAuth-only OpenCode database could not be prepared.')
+        }
+        Write-Host 'OpenCode verified the selected OAuth credential in its private database.'
+    }
     # Fail closed on CLI variants without the requisite noninteractive/structured interface.
-    $help = Invoke-Cli $openCode @('run','--help') $repo
+    $help = Invoke-OpenCode $openCode @('run','--help') $repo
     foreach ($flag in @('--agent','--format','--auto')) {
         if ($help -notmatch [regex]::Escape($flag)) { throw "Installed OpenCode does not support $flag; update OpenCode first." }
     }
     if ($limitsEnabled -and ($usageKind -eq 'balance' -or ($usageKind -eq 'quota' -and [bool](Read-Member (Read-Member $activeOpenCodeAccount 'quota') 'trackOpenCodeCosts')))) {
-        $statsHelp = Invoke-Cli $openCode @('stats','--help') $repo
+        $statsHelp = Invoke-OpenCode $openCode @('stats','--help') $repo
         if ($statsHelp -notmatch '\-\-json') { throw 'Installed OpenCode lacks stats --json; update to compatible OpenCode v2.' }
     }
-    if (($Once -or $Continuous -or $hasSetBalance) -and [string](Read-Member $activeOpenCodeAccount 'id') -ne 'legacy') {
+    if (-not $oauthRun -and ($Once -or $Continuous -or $hasSetBalance) -and [string](Read-Member $activeOpenCodeAccount 'id') -ne 'legacy') {
         Switch-OpenCodeAccount $openCode $activeOpenCodeAccount $repo
         Write-Host "OpenCode account selected: $([string](Read-Member $activeOpenCodeAccount 'label')) ($usageKind)"
     }
@@ -1838,6 +1895,7 @@ try {
         # The file is user-owned and versioned. Re-check it before every worker
         # so a newly committed project rule applies to the next iteration.
         Assert-ProjectInstructionsFile $repo $projectInstructions
+        if ($oauthRun) { [void](Invoke-TerraOAuthTool 'verify' @($env:OPENCODE_DB)) }
         $canPlan = $Continuous -and $null -ne $roadmapValidator -and -not $plannedTask.Children.Count
         $planningIteration = $canPlan -and [bool](Read-Member $autopilotState['tasks'][$plannedTask.Id] 'planRequested') -and
             -not (Invoke-Cli 'git' @('-C',$repo,'status','--porcelain') $repo).Trim()
@@ -1876,7 +1934,7 @@ try {
             if ($canPlan) { $argsList += '-AllowPlanning' }
             if ($planningIteration) { $argsList += '-PlanningOnly' }
             if ($null -ne $projectIntegrationHarness) { $argsList += @('-IntegrationHarnessFile',$projectIntegrationHarness.Path) }
-            if ($InstanceId -or $ProfileId) { $argsList += '-Standalone' }
+            if ($script:openCodeStandalone) { $argsList += '-Standalone' }
             if ($null -ne $proxyBridge) { $argsList += @('-ProxyUrl',$proxyBridge.Url,'-NoProxy',$proxyBridge.NoProxy,'-CaFile',$proxyBridge.CaFile) }
             $reasoning = Read-Member (Read-Member $cfg 'openCode') 'reasoning'
             if ($null -ne $reasoning -and [bool](Read-Member $reasoning 'showThinking')) { $argsList += '-ShowThinking' }
@@ -1892,6 +1950,7 @@ try {
                 $size = (Get-Item -LiteralPath $eventsPath).Length
                 Write-UiEvent 'iteration-heartbeat' @{ iteration=$i; elapsedSeconds=[Math]::Round($elapsed.TotalSeconds,0); eventBytes=$size }
                 if ($size -gt ([double]$cfg.execution.maxRawLogMiB * 1MB)) { $termination = 'raw-log-size-limit'; break }
+                if ($oauthRun -and (Test-OAuthWorkerCharge $eventsPath)) { $termination = 'oauth-unexpected-billed-usage'; break }
                 if ($limitsEnabled) { try {
                     $liveUsage = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot
                     $liveBlock = Get-BudgetStopReason $liveUsage $profileBudget $true
@@ -1919,6 +1978,7 @@ try {
             $activeChild = $null
         }
         $ended = Get-Date
+        if ($oauthRun -and (Test-OAuthWorkerCharge $eventsPath)) { $termination = 'oauth-unexpected-billed-usage' }
         if ($ShowProgress) {
             Write-Progress -Id 2 -ParentId 1 -Activity 'OpenCode | current iteration' -Completed
             Write-Progress -Id 1 -Activity 'Terra Runner | development cycle' -Completed
@@ -1965,7 +2025,8 @@ try {
         }
         $transientNetworkFailure = Test-TransientNetworkFailure $eventsPath $stderrPath
         $transientProviderFailure = if ($transientNetworkFailure) { $null } else { Get-TransientProviderFailure $eventsPath }
-        if ($transientNetworkFailure -and $termination -ne 'provider-quota-refresh-required') { $termination = 'transient-tls-or-ssl-failure' }
+        if ($oauthRun -and -not $termination -and 'provider.auth' -in $eventErrorTypes) { $termination = 'oauth-provider-auth-rejected' }
+        if ($transientNetworkFailure -and $termination -notin @('provider-quota-refresh-required','oauth-unexpected-billed-usage','oauth-provider-auth-rejected')) { $termination = 'transient-tls-or-ssl-failure' }
         if ($eventErrors -gt 0 -and -not $termination) { $termination = "opencode-reported-$eventErrors-errors" }
         $maxToolErrors = if ($null -ne (Read-Member $cfg.execution 'maxToolErrorsPerIteration')) { [int]$cfg.execution.maxToolErrorsPerIteration } else { 15 }
         if ($toolErrors -gt $maxToolErrors -and -not $termination) { $termination = "too-many-tool-errors-$toolErrors" }
@@ -2206,6 +2267,12 @@ try {
         Write-Host "Daily project report: $reportPath"
         Rotate-ProjectLogs $logsPath $cfg.logs
         Rotate-Reports $projectData $cfg.logs
+        if ($termination -eq 'oauth-unexpected-billed-usage') {
+            throw [TerraOAuthVerificationFailed]::new('OpenCode reported billable usage during an OAuth run. Terra stopped the run.')
+        }
+        if ($termination -eq 'oauth-provider-auth-rejected') {
+            throw [TerraOAuthVerificationFailed]::new('The provider rejected the selected OAuth login. Terra stopped the run.')
+        }
         if ($Continuous -and $termination -eq 'provider-quota-refresh-required') {
             if ($doneAfter -eq $doneBefore) { $i-- }
             continue
@@ -2256,6 +2323,7 @@ catch {
     # text, because a command/provider can include sensitive environment data.
     $failureReason = 'runner-internal-error'
     if ($_.Exception -is [TerraQuotaRefreshRequired]) { $failureReason = 'provider-quota-refresh-required' }
+    elseif ($_.Exception -is [TerraOAuthVerificationFailed]) { $failureReason = 'provider-oauth-verification-failed' }
     elseif ($_.Exception.Message -match 'not a git repository') { $failureReason = 'project-git-repository-required' }
     Write-UiEvent 'runner-failed' @{ reason=$failureReason }
     Write-Error ("Terra Runner internal error: " + $_.Exception.Message)
@@ -2265,4 +2333,7 @@ finally {
     if ($null -ne $activeChild) { Stop-Child $activeChild; $activeChild.Dispose() }
     Stop-TerraProxyBridge $proxyBridge
     if ($null -ne $lock) { $lock.Dispose() }
+    foreach ($variable in $savedOAuthEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($variable,$savedOAuthEnvironment[$variable])
+    }
 }

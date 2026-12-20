@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { spawn } from 'node:child_process';
+import { pipeline } from 'node:stream/promises';
 
 const STORE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -19,6 +20,14 @@ export function projectManagedStore(settings, project) {
 
 export function isProjectManagedStore(store) { return store?.kind === 'project-managed'; }
 
+export function registerProjectManagedStore(settings, project) {
+  const existing = projectManagedStore(settings, project);
+  if (existing) return existing;
+  const store = { id: projectManagedStoreId(project.id), name: `Project ${project.id} (managed)`, kind: 'project-managed', projectId: project.id };
+  settings.openCode.stores.push(store);
+  return store;
+}
+
 export function projectAuthStorePath(configPath, storeId) {
   if (!STORE_ID.test(String(storeId))) throw new Error('Unsafe project authentication store ID.');
   return path.join(path.dirname(path.resolve(configPath)), 'opencode-stores', storeId, 'opencode.db');
@@ -27,6 +36,9 @@ export function projectAuthStorePath(configPath, storeId) {
 function launch(executable, args, cwd, env, acceptsStdin = false) {
   const batch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable);
   const stdio = [acceptsStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'];
+  if (/\.ps1$/i.test(executable)) {
+    return spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', executable, ...args], { cwd, shell: false, stdio, env: { ...process.env, ...env } });
+  }
   if (!batch) return spawn(executable, args, { cwd, shell: false, stdio, env: { ...process.env, ...env } });
   // auth commands use only a resolved OpenCode shim and fixed/safe arguments.
   // Reject cmd metacharacters before forming the one command line needed for a
@@ -40,8 +52,16 @@ function launch(executable, args, cwd, env, acceptsStdin = false) {
 
 function waitFor(child) {
   return new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', code => code === 0 ? resolve() : reject(new Error('OpenCode authentication command failed.')));
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('OpenCode authentication command timed out.'));
+    }, 30000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error('OpenCode authentication command failed.'));
+    });
   });
 }
 
@@ -61,7 +81,7 @@ async function withLock(configPath, storeId, action) {
   finally { await fs.rm(lock, { recursive: true, force: true }); }
 }
 
-async function streamProviderCredentials({ executable, cwd, provider, sourceEnv, targetEnv }) {
+export async function streamProviderCredentials({ executable, cwd, provider, sourceEnv, targetEnv }) {
   // `auth export`/`import` must be process-scoped. Without --standalone an
   // already-running shared OpenCode service can acknowledge the commands
   // while ignoring OPENCODE_DB, leaving a managed-store record with no DB.
@@ -69,21 +89,25 @@ async function streamProviderCredentials({ executable, cwd, provider, sourceEnv,
   const importer = launch(executable, ['--standalone', 'auth', 'import'], cwd, targetEnv, true);
   // Credentials are intentionally piped process-to-process. Do not collect,
   // decode, print, or persist the export stream in Terra Runner.
-  exporter.stdout.pipe(importer.stdin);
   exporter.stderr.resume(); importer.stdout.resume(); importer.stderr.resume();
-  try { await Promise.all([waitFor(exporter), waitFor(importer)]); }
+  try { await Promise.all([pipeline(exporter.stdout, importer.stdin), waitFor(exporter), waitFor(importer)]); }
   catch {
     exporter.kill(); importer.kill();
     throw new Error('Project authentication setup failed. Reconnect the selected OpenCode profile and try again.');
   }
 }
 
-export async function readOpenCodeAuthAccounts({ executable, cwd, env = null, standalone = false }) {
-  const child = launch(executable, [...(standalone ? ['--standalone'] : []), 'auth', 'list', '--format', 'json'], cwd, env);
+export async function readOpenCodeCommand({ executable, cwd, env, args }) {
+  const child = launch(executable, args, cwd, env);
   let output = '';
   child.stdout.on('data', chunk => { output += String(chunk); });
   child.stderr.resume();
   await waitFor(child);
+  return output;
+}
+
+export async function readOpenCodeAuthAccounts({ executable, cwd, env = null, standalone = false }) {
+  const output = await readOpenCodeCommand({ executable, cwd, env, args: [...(standalone ? ['--standalone'] : []), 'auth', 'list', '--format', 'json'] });
   let providers;
   try { providers = JSON.parse(output); }
   catch { throw new Error('OpenCode returned an invalid account list.'); }
@@ -92,6 +116,7 @@ export async function readOpenCodeAuthAccounts({ executable, cwd, env = null, st
     for (const credential of provider.connections || []) {
       accounts.push({
         id: `${provider.id}:${credential.id}`,
+        connectionType: credential.type || '',
         provider: provider.id,
         credentialId: credential.id,
         label: credential.label || provider.name || provider.id,
@@ -113,7 +138,7 @@ export async function ensureProjectAuthStore({ settings, project, profile, confi
   const existing = projectManagedStore(settings, project);
   const storeId = existing?.id || projectManagedStoreId(project.id);
   const targetDb = projectAuthStorePath(configPath, storeId);
-  const sourceEnv = sourceStoreId === 'legacy-shared' ? {} : { OPENCODE_DB: projectAuthStorePath(configPath, sourceStoreId) };
+  const sourceEnv = { OPENCODE_DB: sourceStoreId === 'legacy-shared' ? undefined : projectAuthStorePath(configPath, sourceStoreId) };
   const targetEnv = { OPENCODE_DB: targetDb };
   try {
     await withLock(configPath, storeId, async () => {
@@ -128,9 +153,7 @@ export async function ensureProjectAuthStore({ settings, project, profile, confi
     if (!existing) await fs.rm(path.dirname(targetDb), { recursive: true, force: true });
     throw error;
   }
-  if (!existing) {
-    settings.openCode.stores.push({ id: storeId, name: `Project ${project.id} (managed)`, kind: 'project-managed', projectId: project.id });
-  }
+  registerProjectManagedStore(settings, project);
   return { storeId, created: !existing };
 }
 

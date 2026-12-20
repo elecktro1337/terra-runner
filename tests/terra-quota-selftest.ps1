@@ -1,5 +1,5 @@
 # Offline quota-refresh regression. The mock worker and Git origin are local.
-param([ValidateSet('Reply','Timeout','Threshold')][string]$Scenario = 'Reply')
+param([ValidateSet('Reply','Timeout','Threshold','OAuthRejected','OAuthBilled')][string]$Scenario = 'Reply')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $runnerRoot = Split-Path -Parent $PSScriptRoot
@@ -25,18 +25,21 @@ function Save-FixtureConfig {
     [IO.File]::Move($temporary,$configPath,$true)
 }
 
-function Start-FixtureRunner([bool]$Interactive) {
+function Start-FixtureRunner([bool]$Interactive, [string]$Instance = '') {
     $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $arguments = @('-NoProfile','-File',$runnerPath,'-Project','quota-test','-ProfileId','mock-profile',
-        '-Config',$configPath,'-Continuous','-MaxIterations','1','-UiEvents')
+    $arguments = @('-NoProfile','-File',$runnerPath,'-Project','quota-test','-Config',$configPath,'-Continuous','-MaxIterations','1','-UiEvents')
+    if ($Instance) { $arguments += @('-InstanceId',$Instance) } else { $arguments += @('-ProfileId','mock-profile') }
     if ($Interactive) { $arguments += '-PromptForQuotaRefresh' }
     foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
     $info.Environment['TERRA_QUOTA_FIXTURE_WORKER'] = Join-Path $PSScriptRoot 'mock-opencode.ps1'
     $info.Environment['TERRA_QUOTA_FIXTURE_MARKER'] = Join-Path $root 'wait-once'
+    $info.Environment['TERRA_MOCK_SOURCE_DB'] = Join-Path $root 'source.db'
+    if ($Scenario -eq 'OAuthRejected') { $info.Environment['TERRA_MOCK_OAUTH_SWITCH_NOOP'] = '1' }
+    if ($Scenario -eq 'OAuthBilled') { $info.Environment['TERRA_MOCK_OAUTH_BILLED'] = '1' }
     return [Diagnostics.Process]::Start($info)
 }
 
@@ -58,7 +61,7 @@ try {
 param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)
 $ErrorActionPreference = 'Stop'
 $marker = $env:TERRA_QUOTA_FIXTURE_MARKER
-if ($Rest[0] -eq 'run' -and $Rest -notcontains '--help' -and -not [IO.File]::Exists($marker)) {
+if ($Rest -contains 'run' -and $Rest -notcontains '--help' -and -not [IO.File]::Exists($marker)) {
     [IO.File]::WriteAllText($marker,'waiting for quota deadline')
     '{"type":"text","part":{"text":"TERRA_SELECTED_TASK: NTD-0001"}}'
     Start-Sleep -Seconds 25
@@ -83,11 +86,46 @@ exit $LASTEXITCODE
         id='mock-profile'; provider='openai'; credentialId='mock-oauth'; credentialLabel='Mock OAuth'
         policy='oauth-managed'; model='openai/mock'; limitPolicy=[ordered]@{mode='critical'}; usageSource=$quota
     })
+    if ($Scenario -eq 'OAuthBilled') {
+        $quota.maxAgeMinutes = 120
+        [IO.File]::WriteAllText((Join-Path $root 'wait-once'),'skip the quota interruption fixture')
+    }
     Save-FixtureConfig
 
     $child = Start-FixtureRunner $false
     $out = $child.StandardOutput.ReadToEndAsync()
     $err = $child.StandardError.ReadToEndAsync()
+    if ($Scenario -eq 'OAuthRejected') {
+        if (!$child.WaitForExit(20000) -or $child.ExitCode -eq 0 -or
+            $err.GetAwaiter().GetResult() -notmatch 'OAuth verification failed' -or
+            $out.GetAwaiter().GetResult() -match 'iteration-started' -or
+            (Test-Path -LiteralPath (Join-Path $root 'wait-once'))) { throw 'A rejected OAuth selection must terminate before launching a model.' }
+        $child.Dispose()
+        $child = $null
+        $instance = [guid]::NewGuid().ToString()
+        $instances = Join-Path $root 'runtime/instances'
+        [void][IO.Directory]::CreateDirectory($instances)
+        $manifest = @{ projectId='quota-test'; profile=$config.openCode.profiles[0] }
+        [IO.File]::WriteAllText((Join-Path $instances "$instance.json"),($manifest | ConvertTo-Json -Depth 20))
+        $child = Start-FixtureRunner $false $instance
+        $out = $child.StandardOutput.ReadToEndAsync()
+        $err = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(20000) -or $child.ExitCode -eq 0 -or
+            $err.GetAwaiter().GetResult() -notmatch 'OAuth verification failed' -or
+            $out.GetAwaiter().GetResult() -match 'iteration-started' -or
+            (Test-Path -LiteralPath (Join-Path $root 'wait-once'))) { throw 'A dispatcher instance must enforce OAuth verification with budget limits disabled.' }
+        Write-Host 'PASS: unconfirmed OAuth stops the main window and dispatcher before model launch.'
+        return
+    }
+    if ($Scenario -eq 'OAuthBilled') {
+        if (!$child.WaitForExit(20000) -or $child.ExitCode -eq 0 -or
+            $err.GetAwaiter().GetResult() -notmatch 'billable usage during an OAuth run' -or
+            ([regex]::Matches($out.GetAwaiter().GetResult(),'"type":"iteration-started"')).Count -ne 1) {
+            throw 'Unexpected simulated cost must terminate the OAuth run.'
+        }
+        Write-Host 'PASS: simulated billable usage terminates the OAuth run.'
+        return
+    }
     if (!$child.WaitForExit(20000) -or $child.ExitCode -eq 0 -or $err.GetAwaiter().GetResult() -notmatch 'Provider snapshot is stale') {
         throw 'Without an interactive host, a stale snapshot should fail promptly with an actionable error.'
     }
@@ -102,17 +140,27 @@ exit $LASTEXITCODE
         foreach ($file in 'terra-core.psm1','terra-roadmap.psm1','terra-prompt.md','terra-worker.ps1') {
             Copy-Item -LiteralPath (Join-Path $runnerRoot $file) -Destination $root
         }
+        $runnerLibrary = Join-Path $root 'node-ui/lib'
+        [void][IO.Directory]::CreateDirectory($runnerLibrary)
+        foreach ($file in 'oauth-runtime.mjs','project-auth-stores.mjs') {
+            Copy-Item -LiteralPath (Join-Path $runnerRoot "node-ui/lib/$file") -Destination $runnerLibrary
+        }
     }
     $child = Start-FixtureRunner $true
     $err = $child.StandardError.ReadToEndAsync()
     $events = [Collections.Generic.List[object]]::new()
+    $transcript = [Collections.Generic.List[string]]::new()
     $requests = 0
     $deadline = [DateTime]::UtcNow.AddSeconds(65)
     while ([DateTime]::UtcNow -lt $deadline) {
         $read = $child.StandardOutput.ReadLineAsync()
-        if (!$read.Wait(30000)) { throw 'Timed out waiting for the next runner event.' }
+        if (!$read.Wait(30000)) {
+            $child.Kill($true)
+            throw "Timed out waiting for the next runner event.`n$($transcript | Select-Object -Last 12 | Out-String)`n$($err.GetAwaiter().GetResult())"
+        }
         $line = $read.GetAwaiter().GetResult()
         if ($null -eq $line) { break }
+        $transcript.Add($line)
         if (!$line.StartsWith('__TERRA_UI__')) { continue }
         $event = $line.Substring('__TERRA_UI__'.Length) | ConvertFrom-Json
         $events.Add($event)
