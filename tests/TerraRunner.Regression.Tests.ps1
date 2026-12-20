@@ -182,7 +182,7 @@ Describe 'Terra Runner safe command dispatch' {
         & $runner -Project safe-project -Config $script:config -Status -ProfileId local-profile
         (Test-Path -LiteralPath $script:calls) | Should Be $false
     }
-    It 'exempts stale percentages above the configured refresh threshold while enforcing the reserve' {
+    It 'obeys the configured snapshot age even with the legacy percentage exemption on disk' {
         $settings = Get-Content -LiteralPath $script:config -Raw | ConvertFrom-Json -AsHashtable
         $settings.schemaVersion = 12
         $observedAt = [DateTimeOffset]::UtcNow.AddHours(-3).ToString('o')
@@ -192,25 +192,14 @@ Describe 'Terra Runner safe command dispatch' {
             limitPolicy=[ordered]@{ mode='critical' }; usageSource=$quota
         }) }
         $settings | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $script:config -Encoding utf8
-        (& $runner -Project safe-project -Config $script:config -Status -ProfileId oauth-profile 6>&1 | Out-String) | Should Match 'provider snapshot threshold reached'
+        $message = ''
+        try { & $runner -Project safe-project -Config $script:config -Status -ProfileId oauth-profile }
+        catch { $message = $_.Exception.Message }
+        $message | Should Match 'Provider snapshot is stale'
 
-        $cases = @(
-            @{ remaining=50; unit='percent'; threshold=50; observedAt=$observedAt },
-            @{ remaining=51; unit='percent'; threshold=$null; observedAt=$observedAt },
-            @{ remaining=51; unit='usd'; threshold=50; observedAt=$observedAt },
-            @{ remaining=51; unit='percent'; threshold=50; observedAt=[DateTimeOffset]::UtcNow.AddMinutes(10).ToString('o') }
-        )
-        foreach ($case in $cases) {
-            $quota.remaining = $case.remaining
-            $quota.unit = $case.unit
-            $quota.skipRefreshAbovePercent = $case.threshold
-            $quota.observedAt = $case.observedAt
-            $settings | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $script:config -Encoding utf8
-            $message = ''
-            try { & $runner -Project safe-project -Config $script:config -Status -ProfileId oauth-profile }
-            catch { $message = $_.Exception.Message }
-            $message | Should Match 'Provider snapshot is stale'
-        }
+        $quota.maxAgeMinutes = 240
+        $settings | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $script:config -Encoding utf8
+        (& $runner -Project safe-project -Config $script:config -Status -ProfileId oauth-profile 6>&1 | Out-String) | Should Match 'provider snapshot threshold reached'
         (Test-Path -LiteralPath $script:calls) | Should Be $false
     }
     It 'validates a main-window project auth store before any OpenCode command' {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultApiLimits, isLocalModel, migrateProfiles, modelsForProfile, policyFor, profileFrom, snapshotFreshness, splitModelVariant } from '../lib/profiles.mjs';
+import { defaultApiLimits, estimateRemainingPercent, isLocalModel, migrateProfiles, modelsForProfile, policyFor, profileFrom, snapshotFreshness, splitModelVariant, withProviderObservation } from '../lib/profiles.mjs';
 import { normalizeProjects, validateProjectId } from '../lib/projects.mjs';
 import { projectDataRoot } from '../lib/reports.mjs';
 import { DIRECT_ROUTE_ID, activeProxyRoute, noProxyValue, normalizeProxy, validateProxyRoute } from '../lib/proxy.mjs';
@@ -24,20 +24,30 @@ test('offers alternate models compatible with the profile account', () => {
   assert.deepEqual(modelsForProfile(models, profileFrom('openai/current', { authMethod: 'oauth' })), ['openai/alternate']);
   assert.deepEqual(modelsForProfile(models, profileFrom('ollama/qwen')), ['lmstudio/qwen']);
 });
-test('accepts a stale percentage snapshot only above the configured refresh threshold', () => {
+test('removes the old age exemption and keeps the configured refresh interval', () => {
   const profile = profileFrom('openai/gpt', { authMethod: 'oauth' });
   const now = Date.parse('2026-12-19T13:00:00Z');
-  Object.assign(profile.usageSource, { observedAt: '2026-12-19T10:00:00Z', remaining: 50.1 });
-  assert.equal(snapshotFreshness(profile, now).ok, false);
-  profile.usageSource.skipRefreshAbovePercent = 50;
+  Object.assign(profile.usageSource, { observedAt: '2026-12-19T10:00:00Z', remaining: 75, skipRefreshAbovePercent: 50 });
   migrateProfiles({ openCode: { profiles: [profile] } });
+  assert.equal('skipRefreshAbovePercent' in profile.usageSource, false);
+  assert.equal(snapshotFreshness(profile, now).ok, false);
+  profile.usageSource.maxAgeMinutes = 240;
   assert.equal(snapshotFreshness(profile, now).ok, true);
-  for (const remaining of [50, 20, 101, null]) {
-    assert.equal(snapshotFreshness({ ...profile, usageSource: { ...profile.usageSource, remaining } }, now).ok, false);
-  }
-  for (const change of [{ unit: 'usd' }, { observedAt: '' }, { observedAt: 'invalid' }, { observedAt: '2026-12-19T13:10:00Z' }]) {
-    assert.equal(snapshotFreshness({ ...profile, usageSource: { ...profile.usageSource, ...change } }, now).ok, false);
-  }
+});
+test('estimates remaining quota from elapsed time and observed drops across reset cycles', () => {
+  const at = hour => `2026-12-19T${hour}:00:00.000Z`;
+  let source = { unit: 'percent', remaining: 90, observedAt: at('10') };
+  assert.equal(estimateRemainingPercent(source, Date.parse(at('11'))), null);
+  source = withProviderObservation(source, 'percent', 80, 120, at('11'));
+  source = withProviderObservation(source, 'percent', 100, 120, at('14'));
+  source = withProviderObservation(source, 'percent', 95, 120, at('16'));
+  const profile = profileFrom('openai/gpt', { authMethod: 'oauth' });
+  profile.usageSource = source;
+  migrateProfiles({ openCode: { profiles: [profile] } });
+  assert.equal(profile.usageSource.percentHistory.length, 4);
+  assert.equal(estimateRemainingPercent(profile.usageSource, Date.parse(at('17'))), 90);
+  assert.equal(estimateRemainingPercent(profile.usageSource, Date.parse('2026-12-20T17:00:00Z')), 0);
+  assert.equal(estimateRemainingPercent(withProviderObservation(source, 'usd', 20, 120, at('17'))), null);
 });
 test('migrates a legacy selected OAuth account without a manual quota', () => {
   const settings = { model: 'openai/gpt', openCode: { activeAccountId: 'oauth', accounts: [{ id: 'oauth', authMethod: 'oauth', credentialId: 'c', label: 'Codex' }], reasoning: {} } };

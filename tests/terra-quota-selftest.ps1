@@ -1,7 +1,9 @@
 # Offline quota-refresh regression. The mock worker and Git origin are local.
+param([ValidateSet('Reply','Timeout','Threshold')][string]$Scenario = 'Reply')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $runnerRoot = Split-Path -Parent $PSScriptRoot
+$runnerPath = Join-Path $runnerRoot 'terra-runner.ps1'
 $root = Join-Path ([IO.Path]::GetTempPath()) "terra-quota-test-$([guid]::NewGuid().ToString('N'))"
 $repo = Join-Path $root 'repo'
 $remote = Join-Path $root 'remote.git'
@@ -29,7 +31,7 @@ function Start-FixtureRunner([bool]$Interactive) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $arguments = @('-NoProfile','-File',(Join-Path $runnerRoot 'terra-runner.ps1'),'-Project','quota-test','-ProfileId','mock-profile',
+    $arguments = @('-NoProfile','-File',$runnerPath,'-Project','quota-test','-ProfileId','mock-profile',
         '-Config',$configPath,'-Continuous','-MaxIterations','1','-UiEvents')
     if ($Interactive) { $arguments += '-PromptForQuotaRefresh' }
     foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
@@ -90,6 +92,17 @@ exit $LASTEXITCODE
         throw 'Without an interactive host, a stale snapshot should fail promptly with an actionable error.'
     }
     $child.Dispose()
+    if ($Scenario -ne 'Reply') {
+        # Exercise the real polling loop with a short deadline in a disposable copy.
+        $runnerText = [IO.File]::ReadAllText($runnerPath)
+        $deadlineSetting = '$responseTimeout = [timespan]::FromMinutes(10)'
+        if (-not $runnerText.Contains($deadlineSetting)) { throw 'Expected the default ten-minute quota prompt deadline.' }
+        $runnerPath = Join-Path $root 'terra-runner.ps1'
+        [IO.File]::WriteAllText($runnerPath, $runnerText.Replace($deadlineSetting, '$responseTimeout = [timespan]::FromSeconds(2)'))
+        foreach ($file in 'terra-core.psm1','terra-prompt.md','terra-worker.ps1') {
+            Copy-Item -LiteralPath (Join-Path $runnerRoot $file) -Destination $root
+        }
+    }
     $child = Start-FixtureRunner $true
     $err = $child.StandardError.ReadToEndAsync()
     $events = [Collections.Generic.List[object]]::new()
@@ -107,7 +120,9 @@ exit $LASTEXITCODE
             $requests++
             if ($requests -eq 1 -and [IO.File]::Exists($child.StartInfo.Environment['TERRA_QUOTA_FIXTURE_MARKER'])) { throw 'The worker started using an expired quota.' }
             if ($requests -gt 2) { throw 'Unexpected repeat quota prompt.' }
-            $quota.remaining = 72
+            if ($Scenario -eq 'Timeout' -and $requests -eq 2) { continue }
+            if ($Scenario -eq 'Threshold' -and $requests -eq 2) { Start-Sleep -Seconds 3 }
+            $quota.remaining = if ($Scenario -eq 'Threshold' -and $requests -eq 1) { 50 } else { 72 }
             $quota.observedAt = [DateTimeOffset]::UtcNow.ToString('o')
             Save-FixtureConfig
         }
@@ -117,9 +132,10 @@ exit $LASTEXITCODE
         throw "The interactive fixture did not finish: $stderr"
     }
     $types = $events | ForEach-Object type
+    $resolution = if ($Scenario -eq 'Timeout') { 'provider-quota-refresh-deferred' } else { 'provider-quota-refreshed' }
     $expectedTypes = @('provider-quota-refresh-required','provider-quota-refreshed','iteration-started',
-        'iteration-finished','provider-quota-refresh-required','provider-quota-refreshed','iteration-started','iteration-finished')
-    $actualTypes = @($types | Where-Object { $_ -in $expectedTypes })
+        'iteration-finished','provider-quota-refresh-required',$resolution,'iteration-started','iteration-finished')
+    $actualTypes = @($types | Where-Object { $_ -in ($expectedTypes + 'provider-quota-refresh-deferred') })
     if (($actualTypes -join ',') -cne ($expectedTypes -join ',')) { throw "Unexpected event sequence: $($actualTypes -join ', ')" }
     $runs = @($events | Where-Object type -eq 'iteration-finished')
     if ($requests -ne 2 -or $runs[0].stoppedReason -ne 'provider-quota-refresh-required' -or
@@ -129,7 +145,11 @@ exit $LASTEXITCODE
     if ((Run-Git @('-C',$repo,'rev-parse','HEAD')) -ne (Run-Git @('-C',$remote,'rev-parse',"refs/heads/$branch"))) {
         throw 'The completion was not published to the local origin.'
     }
-    Write-Host 'PASS: stale OAuth quota pauses, requests an update and resumes the same bounded Autopilot process.'
+    if ($Scenario -eq 'Timeout') {
+        $persisted = (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -AsHashtable).openCode.profiles[0].usageSource
+        if ([DateTimeOffset]$persisted.observedAt -ne [DateTimeOffset]$quota.observedAt -or $persisted.remaining -ne $quota.remaining) { throw 'A timeout must preserve the last manual observation.' }
+    }
+    Write-Host "PASS ($Scenario): stale OAuth quota pauses and resumes the same bounded Autopilot process."
 } finally {
     if ($null -ne $child) {
         if (!$child.HasExited) { $child.Kill($true); [void]$child.WaitForExit(5000) }

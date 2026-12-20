@@ -9,7 +9,7 @@ import inquirer from 'inquirer';
 import chalk from 'chalk';
 import figlet from 'figlet';
 import ora from 'ora';
-import { defaultApiLimits, isLocalModel, migrateProfiles, modelProvider, modelsForProfile, percentRefreshThreshold, profileFrom, snapshotFreshness, splitModelVariant } from './lib/profiles.mjs';
+import { defaultApiLimits, estimateRemainingPercent, isLocalModel, migrateProfiles, modelProvider, modelsForProfile, profileFrom, snapshotFreshness, splitModelVariant, withProviderObservation } from './lib/profiles.mjs';
 import { DEFAULT_PROJECT_INSTRUCTIONS, normalizeProjects, validateProjectId, validateProjectInstructionsPath, validateProjectIntegrationHarnessPath } from './lib/projects.mjs';
 import { dailyReports, latestIterationSummary, iterationSummariesSince, projectDataRoot } from './lib/reports.mjs';
 import { DIRECT_ROUTE_ID, PROXY_PROTOCOLS, activeProxyRoute, normalizeProxy, redactedRoute, validateProxyRoute } from './lib/proxy.mjs';
@@ -231,17 +231,18 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
     process.stdin.on('data', onInput); process.on('SIGINT', onSigint);
   };
   const cleanupControls = () => { if (!interactive) return; process.stdin.off('data', onInput); process.off('SIGINT', onSigint); process.stdin.setRawMode?.(false); };
-  const requestFreshQuota = async detail => {
+  const requestFreshQuota = async event => {
     if (control || quotaPromptController || runnerClosed) return;
-    quotaPromptController = new AbortController();
+    const controller = new AbortController();
+    quotaPromptController = controller;
     cleanupControls();
     liveHeader.clear(); status.clear(); footer.clear();
     if (liveAttached) process.stdout.write('\x1b[?25h');
     try {
-      const refreshed = await refreshSnapshotBeforeRun(settings, profile, { detail }, quotaPromptController.signal);
-      if (!refreshed && !runnerClosed) await requestControl('stop');
+      const refreshed = await refreshSnapshotBeforeRun(settings, profile, event, controller.signal);
+      if (!refreshed && !runnerClosed && !controller.signal.aborted) await requestControl('stop');
     } catch (error) {
-      if (!runnerClosed) {
+      if (!runnerClosed && !controller.signal.aborted) {
         if (error?.name !== 'ExitPromptError') providerNotices.push(chalk.yellow('The provider quota could not be refreshed.'));
         await requestControl('stop');
       }
@@ -280,12 +281,19 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
                 iterationStarted = Date.now();
                 stage = 'Autopilot paused for a fresh provider quota';
                 checkpoint = 'No development agent is running';
-                if (!quotaPromptController && !control) quotaPrompt = requestFreshQuota(event.detail || 'Enter the current provider observation.');
+                if (!quotaPromptController && !control) quotaPrompt = requestFreshQuota(event);
               }
               if (event.type === 'provider-quota-refreshed') {
                 iterationStarted = Date.now();
                 stage = 'Provider quota updated. Preparing next iteration';
                 checkpoint = '';
+              }
+              if (event.type === 'provider-quota-refresh-deferred') {
+                iterationStarted = Date.now();
+                stage = 'Autopilot resumed using the last reported quota';
+                checkpoint = `Last reported quota: ${event.remaining}%`;
+                providerNotices.push(chalk.yellow(`Autopilot resumed after the quota prompt timed out. Last reported quota: ${event.remaining}%.`));
+                quotaPromptController?.abort();
               }
               if (event.type === 'provider-quota-below-reserve') {
                 providerNotices.push(chalk.yellow(`Autopilot stopped: ${event.reason}`));
@@ -364,9 +372,7 @@ function limitSummary(profile) {
 function usageSourceSummary(profile) {
   const source = profile?.usageSource || {}; if (source.kind !== 'snapshot') return 'Not applicable';
   const unit = source.unit === 'usd' ? 'USD' : 'percent'; const value = source.remaining == null ? 'not set' : `${source.remaining} ${unit}`;
-  const threshold = percentRefreshThreshold(source);
-  const exception = threshold === null ? '' : `; skip refresh above ${threshold}%`;
-  return `Snapshot: ${value}; reserve ${source.reserve ?? 0} ${unit}; refresh within ${source.maxAgeMinutes ?? 120} min${exception}`;
+  return `Snapshot: ${value}; reserve ${source.reserve ?? 0} ${unit}; refresh within ${source.maxAgeMinutes ?? 120} min`;
 }
 function profileKindLabel(profile) {
   if (profile.policy === 'local') return chalk.green('[LOCAL]');
@@ -412,36 +418,31 @@ async function configureSnapshot(settings, profile) {
   if (profile.policy === 'local') { console.log(chalk.green('\nLocal profile: snapshots and provider limits are not applicable.')); return pause(); }
   const current = profile.usageSource?.kind === 'snapshot' ? profile.usageSource : { unit: 'percent', remaining: null, reserve: 5, maxAgeMinutes: 120 };
   const unit = await pick('Balance/quota snapshot unit', [{ name: 'Percent remaining (0–100)', value: 'percent' }, { name: 'Money remaining (USD)', value: 'usd' }]); if (!unit) return;
-  const defaultRemaining = current.remaining == null ? (unit === 'percent' ? 100 : 0) : current.remaining;
-  const remaining = numberValue(await input({ message: unit === 'percent' ? 'Provider-reported remaining percent' : 'Provider-reported remaining USD', default: String(defaultRemaining) }), Number(defaultRemaining));
-  if (unit === 'percent' && remaining > 100) { console.log(chalk.yellow('Percent cannot exceed 100.')); return pause(); }
+  if (unit === 'percent') showQuotaEstimate(current);
+  const canKeep = current.unit === unit && current.remaining != null && Number.isFinite(Date.parse(current.observedAt));
+  const label = unit === 'percent' ? 'Provider-reported remaining percent' : 'Provider-reported remaining USD';
+  const raw = await input({
+    message: canKeep ? `${label} (blank keeps ${current.remaining})` : label,
+    validate: value => (canKeep && !String(value).trim()) || validateProviderReading(value, unit)
+  });
+  const keepReading = canKeep && !String(raw).trim();
+  const remaining = keepReading ? current.remaining : numberValue(raw, NaN);
   const maxAgeMinutes = numberValue(await input({ message: 'Snapshot refresh interval (minutes)', default: String(current.maxAgeMinutes ?? 120) }), Number(current.maxAgeMinutes ?? 120));
   if (maxAgeMinutes < 1) { console.log(chalk.yellow('Refresh interval must be at least one minute.')); return pause(); }
-  profile.usageSource = { kind: 'snapshot', unit, remaining, reserve: current.reserve ?? 0, maxAgeMinutes, skipRefreshAbovePercent: unit === 'percent' ? percentRefreshThreshold(current) : null, observedAt: new Date().toISOString(), costTracking: { enabled: false, baselineAllTimeCostUsd: null, baselineObservedAt: '' } };
+  profile.usageSource = keepReading ? { ...current, maxAgeMinutes } : withProviderObservation(current, unit, remaining, maxAgeMinutes);
   await save(settings);
   const persisted = JSON.parse(await fs.readFile(configPath, 'utf8')); const saved = persisted.openCode?.profiles?.find(item => item.id === profile.id)?.usageSource;
-  if (!saved || Number(saved.remaining) !== remaining || saved.unit !== unit) throw new Error('Snapshot save verification failed. Reopen the profile before starting development.');
-  console.log(chalk.green('Provider snapshot saved.')); if (current.costTracking?.enabled) console.log(chalk.gray('The local OpenCode cost estimate was reset; enable it again to establish a new baseline.')); return pause();
+  if (!saved || Number(saved.remaining) !== Number(remaining) || saved.unit !== unit) throw new Error('Snapshot save verification failed. Reopen the profile before starting development.');
+  console.log(chalk.green('Provider snapshot saved.')); if (!keepReading && current.costTracking?.enabled) console.log(chalk.gray('The local OpenCode cost estimate was reset; enable it again to establish a new baseline.')); return pause();
 }
-async function configurePercentRefresh(settings, profile) {
-  const source = profile.usageSource;
-  const mode = await pick('Percentage snapshot refresh', [
-    { name: 'Skip age-based refresh above a percentage', value: 'threshold' },
-    { name: 'Always apply the refresh interval', value: 'interval' }
-  ]);
-  if (!mode) return;
-  let threshold = null;
-  if (mode === 'threshold') {
-    const readPercent = value => String(value).trim() ? numberValue(value, NaN) : NaN;
-    const raw = await input({
-      message: 'Skip refresh when reported percent is above',
-      default: String(percentRefreshThreshold(source) ?? 50),
-      validate: value => (readPercent(value) <= 100) || 'Enter a number from 0 to 100.'
-    });
-    threshold = readPercent(raw);
-  }
-  source.skipRefreshAbovePercent = threshold;
-  await save(settings);
+function showQuotaEstimate(source) {
+  const estimate = estimateRemainingPercent(source);
+  if (estimate !== null) console.log(chalk.gray(`Estimated remaining: ~${estimate.toFixed(1)}% from manual readings.`));
+}
+function validateProviderReading(value, unit) {
+  const amount = numberValue(value, NaN);
+  if (String(value).trim() && Number.isFinite(amount) && (unit !== 'percent' || amount <= 100)) return true;
+  return unit === 'percent' ? 'Enter a number from 0 to 100.' : 'Enter a non-negative USD amount.';
 }
 function openCodeCostFromStats(value) {
   if (!value || typeof value !== 'object') return null;
@@ -472,27 +473,28 @@ async function refreshSnapshotBeforeRun(settings, profile, reason, signal) {
   header(settings);
   console.log(chalk.bold.cyan('PROVIDER SNAPSHOT REQUIRED'));
   console.log(chalk.gray('Enter the current provider-reported balance or quota to continue safely.'));
-  console.log(`  ${chalk.yellow(reason.detail)}`);
+  console.log(`  ${chalk.yellow(reason.detail || 'Enter the current provider observation.')}`);
   const current = profile.usageSource?.kind === 'snapshot' ? profile.usageSource : { unit: 'percent', remaining: null, reserve: 0, maxAgeMinutes: 120 };
   let unit = current.unit === 'usd' ? 'usd' : 'percent';
   if (current.remaining == null && !signal) {
     unit = await pick('Snapshot unit', [{ name: 'Money remaining (USD)', value: 'usd' }, { name: 'Quota remaining (percent)', value: 'percent' }]);
     if (!unit) return false;
   }
+  if (unit === 'percent') showQuotaEstimate(current);
+  if (reason.resumeAfterMinutes) {
+    console.log(chalk.gray(`Without a reply, Autopilot will resume in ${reason.resumeAfterMinutes} min using the last reported ${current.remaining}%.`));
+  }
   const label = unit === 'usd' ? 'Provider-reported remaining USD' : 'Provider-reported remaining percent';
-  const validate = value => {
-    const amount = numberValue(value, NaN);
-    if (String(value).trim() && Number.isFinite(amount) && (unit !== 'percent' || amount <= 100)) return true;
-    return unit === 'percent' ? 'Enter a number from 0 to 100.' : 'Enter a non-negative USD amount.';
-  };
+  const validate = value => validateProviderReading(value, unit);
   const raw = await input({ message: signal ? `${label} (Ctrl+C to stop Autopilot)` : label, validate }, signal);
+  if (signal?.aborted) return false;
   const remaining = numberValue(raw, NaN);
   if (!Number.isFinite(remaining) || (unit === 'percent' && remaining > 100)) {
     console.log(chalk.yellow(unit === 'percent' ? 'Enter a number from 0 to 100.' : 'Enter a non-negative USD amount.'));
     await pause();
     return false;
   }
-  profile.usageSource = { kind: 'snapshot', unit, remaining, reserve: current.reserve ?? 0, maxAgeMinutes: Number(current.maxAgeMinutes ?? 120), skipRefreshAbovePercent: unit === 'percent' ? percentRefreshThreshold(current) : null, observedAt: new Date().toISOString(), costTracking: { enabled: false, baselineAllTimeCostUsd: null, baselineObservedAt: '' } };
+  profile.usageSource = withProviderObservation(current, unit, remaining, Number(current.maxAgeMinutes ?? 120));
   try {
     await save(settings);
     const persisted = JSON.parse(await fs.readFile(configPath, 'utf8'));
@@ -560,7 +562,12 @@ async function configureType(settings, profile) {
     const storeId = await pickAuthStore(settings, profile.authStoreId); if (!storeId) return;
     let inventory; try { inventory = await refreshOpenCode(settings, storeId); } catch (error) { console.log(chalk.red(error.message)); return pause(); }
     const accounts = inventory.accounts.filter(account => account.provider.toLowerCase() === profile.provider); if (!accounts.length) { console.log(chalk.yellow(`No ${profile.provider} OpenCode credential is available.`)); return pause(); }
-    const id = await pick('Credential', accounts.map(account => ({ name: `${account.label}  ${chalk.gray(`[${account.authMethod || 'unknown'}]`)}`, value: account.id }))); if (!id) return; const account = accounts.find(item => item.id === id); profile.policy = policy; profile.credentialId = account.credentialId; profile.credentialLabel = account.label; profile.authStoreId = storeId;
+    const id = await pick('Credential', accounts.map(account => ({ name: `${account.label}  ${chalk.gray(`[${account.authMethod || 'unknown'}]`)}`, value: account.id }))); if (!id) return;
+    const account = accounts.find(item => item.id === id);
+    if (profile.usageSource?.kind === 'snapshot' && (profile.credentialId !== account.credentialId || profile.authStoreId !== storeId)) {
+      profile.usageSource = { ...withProviderObservation(null, profile.usageSource.unit, null, profile.usageSource.maxAgeMinutes, ''), reserve: profile.usageSource.reserve };
+    }
+    profile.policy = policy; profile.credentialId = account.credentialId; profile.credentialLabel = account.label; profile.authStoreId = storeId;
   }
   if (profile.policy === 'api' && !profile.limits) profile.limits = defaultApiLimits(); await save(settings);
 }
@@ -594,11 +601,10 @@ async function profileScreen(settings, profile) {
     const canDelete = settings.openCode.profiles.length > 1;
     const actions = [{ name: 'Change model', value: 'model' }, { name: 'Configure account type', value: 'type' }, { name: 'Configure reasoning', value: 'reasoning' }];
     if (profile.policy !== 'local') actions.push({ name: 'Configure provider snapshot', value: 'snapshot' }, { name: 'Configure limits', value: 'policy' });
-    if (profile.policy !== 'local' && profile.usageSource?.unit === 'percent') actions.push({ name: 'Configure percentage snapshot refresh', value: 'percent-refresh' });
     if (profile.policy === 'api' && profile.usageSource?.unit === 'usd') actions.push({ name: 'Configure local OpenCode cost estimate', value: 'cost-estimate' });
     if (canDelete) actions.push({ name: chalk.red('Remove this profile'), value: 'remove' });
     const action = await pick('Profile actions', actions);
-    if (!action) return; if (action === 'model') await configureModel(settings, profile); if (action === 'type') await configureType(settings, profile); if (action === 'reasoning') await configureReasoning(settings, profile); if (action === 'snapshot') await configureSnapshot(settings, profile); if (action === 'policy') await configureLimitPolicy(settings, profile); if (action === 'percent-refresh') await configurePercentRefresh(settings, profile); if (action === 'cost-estimate') await configureOpenCodeCostEstimate(settings, profile);
+    if (!action) return; if (action === 'model') await configureModel(settings, profile); if (action === 'type') await configureType(settings, profile); if (action === 'reasoning') await configureReasoning(settings, profile); if (action === 'snapshot') await configureSnapshot(settings, profile); if (action === 'policy') await configureLimitPolicy(settings, profile); if (action === 'cost-estimate') await configureOpenCodeCostEstimate(settings, profile);
     if (action === 'remove' && await yesNo(`Remove profile '${profile.model}'? This does not disconnect or delete the OpenCode account.`)) {
       settings.openCode.profiles = settings.openCode.profiles.filter(item => item.id !== profile.id);
       await save(settings); console.log(chalk.green('Profile removed.')); await pause(); return;

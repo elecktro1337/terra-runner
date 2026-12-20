@@ -58,6 +58,7 @@ $OutputEncoding = $Utf8NoBom
 try { [Console]::OutputEncoding = $Utf8NoBom } catch { }
 try { [Console]::InputEncoding = $Utf8NoBom } catch { }
 $Invariant = [System.Globalization.CultureInfo]::InvariantCulture
+$script:quotaRefreshDeferredUntil = [DateTimeOffset]::MinValue
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Import-Module (Join-Path $ScriptDir 'terra-core.psm1') -Force -ErrorAction Stop
 $Config = Resolve-TerraConfigPath -Config $Config -Portable:$Portable -InstallRoot $ScriptDir
@@ -903,12 +904,11 @@ function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Director
     catch { throw [TerraQuotaRefreshRequired]::new($_.Exception.Message) }
     $observedAt = $observed.ToString('o')
     $maxAge = Require-PositiveNumber (Read-Member $quota 'maxAgeMinutes') 'quota.maxAgeMinutes'
-    $age = ([DateTimeOffset]::UtcNow - $observed.ToUniversalTime()).TotalMinutes
+    $now = [DateTimeOffset]::UtcNow
+    $age = ($now - $observed).TotalMinutes
     $unit = [string](Read-Member $quota 'unit')
-    $threshold = Read-Member $quota 'skipRefreshAbovePercent'
-    $skipAgeCheck = $unit -eq 'percent' -and ($threshold -is [long] -or $threshold -is [double] -or $threshold -is [int]) -and
-        $threshold -ge 0 -and $threshold -le 100 -and $remaining -gt $threshold -and $remaining -le 100
-    if ($age -lt -2 -or ($age -gt $maxAge -and -not $skipAgeCheck)) { throw [TerraQuotaRefreshRequired]::new("Provider snapshot is stale ($([Math]::Round($age,1)) minutes). Enter a fresh observation before development.") }
+    $refreshDeferred = $unit -eq 'percent' -and $now -lt $script:quotaRefreshDeferredUntil
+    if ($age -lt -2 -or ($age -gt $maxAge -and -not $refreshDeferred)) { throw [TerraQuotaRefreshRequired]::new("Provider snapshot is stale ($([Math]::Round($age,1)) minutes). Enter a fresh observation before development.") }
     $allTime = New-ZeroUsage 'all'; $reportedRemaining = $remaining; $estimatedSpend = $null
     if ([bool](Read-Member $quota 'trackOpenCodeCosts')) {
         $baseline = Require-NonNegativeNumber (Read-Member $quota 'costBaselineAllTimeUsd') 'quota.costBaselineAllTimeUsd'
@@ -927,8 +927,21 @@ function Wait-ForQuotaRefresh([string]$Reason) {
     $account = Get-ActiveOpenCodeAccount $cfg
     $previous = $account.quota
     $requestedAt = [DateTimeOffset]::UtcNow
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $responseTimeout = [timespan]::FromMinutes(10)
+    $lastRemaining = Read-Member $previous 'remaining'
+    $canDefer = $false
+    if ((Read-Member $previous 'unit') -eq 'percent') {
+        try {
+            $lastObserved = ConvertTo-UtcTimestamp (Read-Member $previous 'observedAt') 'Missing quota timestamp.'
+            $canDefer = $lastObserved -le $requestedAt -and [double]$lastRemaining -gt 50 -and [double]$lastRemaining -le 100 -and
+                [double]$lastRemaining -gt [double](Read-Member $previous 'reserve')
+        } catch { }
+    }
+    $prompt = @{ detail=$Reason }
+    if ($canDefer) { $prompt.resumeAfterMinutes = $responseTimeout.TotalMinutes }
     Write-Host 'Autopilot paused: waiting for a fresh provider quota observation.'
-    Write-UiEvent 'provider-quota-refresh-required' @{ detail=$Reason }
+    Write-UiEvent 'provider-quota-refresh-required' $prompt
     while (-not ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $abortPath))) {
         try {
             $saved = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable -Depth 40
@@ -946,12 +959,12 @@ function Wait-ForQuotaRefresh([string]$Reason) {
                     $candidate = [ordered]@{
                         configured=$true; unit=$unit; remaining=$remaining; reserve=$previous.reserve
                         observedAt=$observed.ToString('o'); maxAgeMinutes=$previous.maxAgeMinutes
-                        skipRefreshAbovePercent=(Read-Member $previous 'skipRefreshAbovePercent')
                         trackOpenCodeCosts=$previous.trackOpenCodeCosts
                         costBaselineAllTimeUsd=$previous.costBaselineAllTimeUsd
                         costBaselineObservedAt=$previous.costBaselineObservedAt
                     }
                     $account.quota = $candidate
+                    $script:quotaRefreshDeferredUntil = [DateTimeOffset]::MinValue
                     $snapshot = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot
                     if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $abortPath)) { return $null }
                     Write-UiEvent 'provider-quota-refreshed' @{}
@@ -959,6 +972,22 @@ function Wait-ForQuotaRefresh([string]$Reason) {
                 }
             }
         } catch { $account.quota = $previous }
+        if ($canDefer -and $timer.Elapsed -ge $responseTimeout) {
+            if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $abortPath)) { return $null }
+            $canDefer = $false
+            try {
+                $refreshInterval = Require-PositiveNumber (Read-Member $previous 'maxAgeMinutes') 'quota.maxAgeMinutes'
+                $script:quotaRefreshDeferredUntil = [DateTimeOffset]::UtcNow.AddMinutes($refreshInterval)
+                $snapshot = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot
+                if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $abortPath)) { return $null }
+                if (-not (Get-BudgetStopReason $snapshot $profileBudget $false)) {
+                    Write-Host "Autopilot resumed using the last reported quota ($lastRemaining%)."
+                    Write-UiEvent 'provider-quota-refresh-deferred' @{ remaining=$snapshot.QuotaReportedRemaining }
+                    return $snapshot
+                }
+            } catch { }
+            $script:quotaRefreshDeferredUntil = [DateTimeOffset]::MinValue
+        }
         Start-Sleep -Seconds 1
     }
     return $null
@@ -1353,7 +1382,6 @@ if ($InstanceId -or $ProfileId) {
             configured=($null -ne (Read-Member $usage 'remaining'))
             unit=[string](Read-Member $usage 'unit'); remaining=(Read-Member $usage 'remaining'); reserve=(Read-Member $usage 'reserve')
             maxAgeMinutes=(Read-Member $usage 'maxAgeMinutes'); observedAt=(Read-Member $usage 'observedAt')
-            skipRefreshAbovePercent=(Read-Member $usage 'skipRefreshAbovePercent')
             trackOpenCodeCosts=[bool](Read-Member $costTracking 'enabled')
             costBaselineAllTimeUsd=(Read-Member $costTracking 'baselineAllTimeCostUsd')
             costBaselineObservedAt=[string](Read-Member $costTracking 'baselineObservedAt')

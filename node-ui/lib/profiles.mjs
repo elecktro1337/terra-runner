@@ -28,11 +28,45 @@ export function modelsForProfile(models, profile) {
   });
 }
 
-export function percentRefreshThreshold(snapshot) {
-  const threshold = snapshot?.skipRefreshAbovePercent;
-  return snapshot?.unit === 'percent' && Number.isFinite(threshold) && threshold >= 0 && threshold <= 100
-    ? threshold
-    : null;
+function percentObservations(source, observation) {
+  const history = Array.isArray(source?.percentHistory) ? source.percentHistory : [];
+  const readings = new Map();
+  for (const reading of [...history, source?.unit === 'percent' ? source : null, observation]) {
+    const time = Date.parse(reading?.observedAt);
+    const remaining = reading?.remaining;
+    if (Number.isFinite(time) && Number.isFinite(remaining) && remaining >= 0 && remaining <= 100) {
+      readings.set(time, { observedAt: new Date(time).toISOString(), remaining });
+    }
+  }
+  return [...readings.entries()].sort(([a], [b]) => a - b).slice(-30).map(([, reading]) => reading);
+}
+
+export function withProviderObservation(source, unit, remaining, maxAgeMinutes, observedAt = new Date().toISOString()) {
+  const percentHistory = percentObservations(source, unit === 'percent' ? { remaining, observedAt } : null);
+  return {
+    kind: 'snapshot', unit, remaining, reserve: source?.reserve ?? 0, maxAgeMinutes, observedAt, percentHistory,
+    costTracking: { enabled: false, baselineAllTimeCostUsd: null, baselineObservedAt: '' }
+  };
+}
+
+export function estimateRemainingPercent(source, now = Date.now()) {
+  if (source?.unit !== 'percent') return null;
+  const readings = percentObservations(source).filter(reading => Date.parse(reading.observedAt) <= now);
+  let totalDrop = 0;
+  let totalTime = 0;
+  for (let index = 1; index < readings.length; index++) {
+    const previous = readings[index - 1];
+    const current = readings[index];
+    const drop = previous.remaining - current.remaining;
+    // An increase can be a provider reset. Neither the change nor its interval measures usage.
+    if (drop >= 0) {
+      totalDrop += drop;
+      totalTime += Date.parse(current.observedAt) - Date.parse(previous.observedAt);
+    }
+  }
+  if (!totalTime) return null;
+  const latest = readings.at(-1);
+  return Math.max(0, latest.remaining - (totalDrop / totalTime) * (now - Date.parse(latest.observedAt)));
 }
 
 export function snapshotFreshness(profile, now = Date.now()) {
@@ -44,11 +78,6 @@ export function snapshotFreshness(profile, now = Date.now()) {
   const age = (now - observed) / 60000;
   if (!Number.isFinite(observed) || age < -2) return { ok: false, detail: 'snapshot has an invalid observation time' };
   if (age > maxAge) {
-    const threshold = percentRefreshThreshold(snapshot);
-    const remaining = Number(snapshot.remaining);
-    if (threshold !== null && remaining > threshold && remaining <= 100) {
-      return { ok: true, detail: `reported ${remaining}% is above the ${threshold}% refresh threshold` };
-    }
     return { ok: false, detail: `snapshot is stale (${age.toFixed(1)} min; refresh interval ${maxAge} min)` };
   }
   return { ok: true, detail: `fresh (${age.toFixed(1)} min old)` };
@@ -92,7 +121,7 @@ export function normalizeProfile(profile) {
     usageSource: policy === 'local' ? { kind: 'none' } : {
       kind: 'snapshot', unit: String(profile?.usageSource?.unit || 'percent'), remaining: profile?.usageSource?.remaining ?? null,
       reserve: Number(profile?.usageSource?.reserve ?? 5), maxAgeMinutes: Number(profile?.usageSource?.maxAgeMinutes ?? 120), observedAt: String(profile?.usageSource?.observedAt || ''),
-      skipRefreshAbovePercent: percentRefreshThreshold(profile?.usageSource),
+      percentHistory: percentObservations(profile?.usageSource),
       costTracking: { enabled: Boolean(profile?.usageSource?.costTracking?.enabled), baselineAllTimeCostUsd: profile?.usageSource?.costTracking?.baselineAllTimeCostUsd ?? null, baselineObservedAt: String(profile?.usageSource?.costTracking?.baselineObservedAt || '') }
     },
     showThinking: Boolean(profile?.showThinking)
@@ -117,7 +146,6 @@ export function migrateProfiles(settings) {
       // succeeded, but a redraw replaced the profile object before save.
       if (profile.policy !== 'local' && profile.usageSource?.remaining == null && account?.quota?.configured) {
         profile.usageSource = { ...profile.usageSource, unit: account.quota.unit, remaining: account.quota.remaining, reserve: account.quota.reserve, maxAgeMinutes: account.quota.maxAgeMinutes, observedAt: account.quota.observedAt };
-        profile.usageSource.skipRefreshAbovePercent = percentRefreshThreshold(profile.usageSource);
       }
     }
   } else {
