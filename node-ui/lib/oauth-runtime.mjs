@@ -42,15 +42,26 @@ async function copySelectedOAuth(sourceDb, targetDb, provider, credentialId) {
     if (other.get(provider, credentialId)) throw new Error('The private database contains an unexpected credential.');
     // SQLite moves the one OAuth value between databases without returning it
     // to JavaScript. No API key enters the runtime database or a staging file.
+    // Keep an OpenCode refresh for the same login when the source has older credentials.
     const copy = connection.prepare(`
       INSERT INTO main.credential
         (id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated)
-      SELECT id, integration_id, label, value, connector_id, method_id, 1, time_created, time_updated
-      FROM oauth_source.credential
-      WHERE integration_id = ? AND id = ? AND json_extract(value, '$.type') = 'oauth'
+      SELECT source.id, source.integration_id, source.label, COALESCE(refreshed.value, source.value),
+        source.connector_id, source.method_id, 1, source.time_created,
+        COALESCE(refreshed.time_updated, source.time_updated)
+      FROM oauth_source.credential AS source
+      LEFT JOIN main.credential AS refreshed ON refreshed.id = source.id
+        AND refreshed.integration_id = source.integration_id
+        AND refreshed.connector_id IS source.connector_id AND refreshed.method_id IS source.method_id
+        AND refreshed.time_created = source.time_created AND refreshed.time_updated > source.time_updated
+        AND json_extract(refreshed.value, '$.type') = 'oauth'
+        AND json_type(refreshed.value, '$.expires') IN ('integer', 'real')
+        AND json_type(source.value, '$.expires') IN ('integer', 'real')
+        AND json_extract(refreshed.value, '$.expires') > json_extract(source.value, '$.expires')
+      WHERE source.integration_id = ? AND source.id = ? AND json_extract(source.value, '$.type') = 'oauth'
       ON CONFLICT(id) DO UPDATE SET
         label = excluded.label, value = excluded.value, connector_id = excluded.connector_id,
-        method_id = excluded.method_id, active = 1, time_updated = excluded.time_updated
+        method_id = excluded.method_id, active = 1, time_created = excluded.time_created, time_updated = excluded.time_updated
     `);
     if (copy.run(provider, credentialId).changes !== 1) throw new Error('The selected OAuth credential could not be copied.');
     connection.exec('COMMIT');

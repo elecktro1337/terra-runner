@@ -41,6 +41,43 @@ test('isolates and activates the exact OAuth credential without modifying the so
   await assert.rejects(verifyOAuthRuntime({ ...options, db }), /sole active/);
 });
 
+test('preserves the selected OAuth refresh on restart and respects a newer source login', { skip }, async t => {
+  const options = await fixture(t);
+  const db = await prepareOAuthRuntime(options);
+  const source = new DatabaseSync(options.source);
+  const runtime = new DatabaseSync(db);
+  const updateLogin = (connection, expires, updated) => connection.prepare(`
+    UPDATE credential SET value = json_set(value, '$.expires', ?), time_updated = ? WHERE id = 'mock-oauth'
+  `).run(expires, updated);
+  const login = connection => ({ ...connection.prepare(`
+    SELECT json_extract(value, '$.expires') AS expires, time_updated AS updated FROM credential WHERE id = 'mock-oauth'
+  `).get() });
+  try {
+    updateLogin(source, 1000, 100);
+    updateLogin(runtime, 2000, 200);
+
+    assert.equal(await prepareOAuthRuntime(options), db);
+    assert.deepEqual(login(runtime), { expires: 2000, updated: 200 });
+    assert.deepEqual(login(source), { expires: 1000, updated: 100 });
+    assert.deepEqual(rows(db), [['mock-oauth', 1]]);
+
+    updateLogin(source, 1500, 300);
+    await prepareOAuthRuntime(options);
+    assert.deepEqual(login(runtime), { expires: 1500, updated: 300 });
+
+    updateLogin(runtime, 4000, 400);
+    source.prepare("UPDATE credential SET time_created = 250 WHERE id = 'mock-oauth'").run();
+    await prepareOAuthRuntime(options);
+    assert.deepEqual(login(runtime), { expires: 1500, updated: 300 });
+
+    source.prepare("DELETE FROM credential WHERE id = 'mock-oauth'").run();
+    await assert.rejects(prepareOAuthRuntime(options), /selected OAuth credential/);
+  } finally {
+    source.close();
+    runtime.close();
+  }
+});
+
 test('rejects credentials that are missing, have the wrong method, or could compete with OAuth', { skip }, async t => {
   const options = await fixture(t);
   await assert.rejects(prepareOAuthRuntime({ ...options, credentialId: 'deleted-account' }), /selected OAuth credential/);
