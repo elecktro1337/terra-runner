@@ -64,7 +64,7 @@ A snapshot is a user-reported provider observation. It contains a unit (`usd` or
 
 For profiles using a snapshot guard, a main-window run, including dry run, fails closed when the snapshot is missing or stale. The UI asks for a fresh value immediately before that run rather than requiring manual JSON editing. Dispatcher instances do not read, write, or validate Terra budget or quota state.
 
-To change the refresh interval, open **Configure provider snapshot** and leave the amount blank to keep the current observation. Terra retains up to 30 manual percentage observations per profile. Snapshot prompts show an estimate when there are at least two comparable readings. The estimate projects the average observed decrease over elapsed time, excluding intervals where the reported quota increased. It appears as a hint and never supplies a snapshot or governs execution.
+To change the refresh interval, open **Configure provider snapshot** and leave the amount blank to keep the current observation. **Percentage snapshot history** shows up to 30 manual readings and their average decline in percentage points per hour. The calculation uses elapsed time and excludes intervals where the reported quota increased. Snapshot prompts show the resulting estimate after there are at least two comparable readings. Only manually reported values govern execution.
 
 In interactive main-window Autopilot, an expired OAuth quota pauses the run and opens a prompt for the current provider-reported percentage. If the quota expires during a worker iteration, the guard stops that worker and Terra verifies repository state before prompting. A fresh value above the configured reserve resumes the same run. Ctrl+C cancels the prompt and stops Autopilot. A value at or below the reserve ends the run with the threshold reported. Unattended CLI runs exit with an actionable error when they need a new OAuth observation.
 
@@ -86,7 +86,27 @@ This is a local estimate only. It may include usage from other projects recorded
 
 ## Autopilot execution
 
-The Autopilot iteration count is selected per launch and is not persisted in a profile. `0` means run until roadmap completion or explicit Stop/Abort; `1`–`1000` sets a limit for that one run. Its scheduler writes a project-local `autopilot-state.json` beside runtime logs, never into the project roadmap or Terra configuration. It schedules only unfinished leaf checkboxes and records each item as `ready`, `active`, `cooldown`, or `recovering`, with a redacted reason, attempt count, and next retry time. A failed, documentation-only, mismatched, or repeatedly partial attempt goes into exponential cooldown; Git, provider, Docker, and transient worker failures use `recovering`. When no task is currently eligible, the instance remains alive and waits until the earliest retry.
+The Autopilot iteration count is selected per launch. `0` runs until Stop/Abort, and `1`–`1000` bounds the model iterations in that run. Before every iteration Terra rereads the roadmap and chooses the first eligible unchecked task in file order. Add `Depends on: PREFIX-0001, PREFIX-0002` or `Mode: interactive` on lines below a checkbox. Missing or open dependencies keep a task ineligible. Interactive work requires explicit window permission at launch, or `-AllowInteractiveTasks` in the CLI. A parent waits for its nested checkboxes and is then eligible for final verification. When no task is eligible, Autopilot reports the blockers and checks again while remaining available for packages. A single-iteration launch reports the blockers and returns.
+
+### Roadmap inbox
+
+Submit the following JSON shape using `pwsh -File .\terra-runner.ps1 -Project my-project -QueueRoadmapPackage .\idea.json`. A chat session with local access can write and submit that file. **Projects → Show roadmap inbox path** locates the local directory for the selected project. To drop files directly, write a temporary file and rename it to `.json` when complete.
+
+```json
+{
+  "projectId": "my-project",
+  "packageId": "idea-2026-001",
+  "tasks": [
+    { "id": "PREFIX-0042", "title": "Describe the change and its verification", "dependsOn": ["PREFIX-0041"], "mode": "auto" }
+  ]
+}
+```
+
+`dependsOn` and `mode` are optional. Dependencies must already exist in the roadmap or in the same package and must be acyclic. Terra processes packages under the project lock and commits each accepted package separately. The Git receipt makes a replay idempotent and rejects a different payload under the same package ID. Processed files receive an `.applied` or `.rejected` suffix. After fixing a rejected package, submit it again.
+
+### Project-authorized planning
+
+Set `roadmapValidator` in the project configuration to a tracked, project-relative PowerShell `.ps1` file to opt in. When an assigned task has multiple independently verifiable results, the worker can request a separate planning iteration before editing. The OpenCode planning agent proposes 2–4 subtasks. Terra checks the IDs and dependency graph, then runs the project validator as `pwsh -NoProfile -NonInteractive -File <validator> -RoadmapPath <candidate.md> -TaskId <parent-id>` from the project directory. A successful validator exits `0` and leaves the worktree clean. Terra commits the accepted roadmap separately, keeps the parent open, and selects eligible subtasks in roadmap order. The original task becomes available for final verification after all its subtasks close.
 
 For an existing repository with an `origin` remote, Autopilot makes the configured `projects[].branch` usable automatically: it checks out an existing local or remote branch, or creates a new branch from the current clean checked-out branch and publishes it through the ordinary non-force push path. A dirty worktree, detached `HEAD`, missing `origin`, or missing Git repository is never auto-repaired; Autopilot remains in recovery waiting instead.
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultApiLimits, estimateRemainingPercent, isLocalModel, migrateProfiles, modelsForProfile, policyFor, profileFrom, snapshotFreshness, splitModelVariant, withProviderObservation } from '../lib/profiles.mjs';
+import { defaultApiLimits, estimateRemainingPercent, isLocalModel, migrateProfiles, modelsForProfile, percentUsageStats, policyFor, profileFrom, snapshotFreshness, splitModelVariant, withProviderObservation } from '../lib/profiles.mjs';
 import { normalizeProjects, validateProjectId } from '../lib/projects.mjs';
 import { projectDataRoot } from '../lib/reports.mjs';
 import { DIRECT_ROUTE_ID, activeProxyRoute, noProxyValue, normalizeProxy, validateProxyRoute } from '../lib/proxy.mjs';
@@ -45,6 +45,7 @@ test('estimates remaining quota from elapsed time and observed drops across rese
   profile.usageSource = source;
   migrateProfiles({ openCode: { profiles: [profile] } });
   assert.equal(profile.usageSource.percentHistory.length, 4);
+  assert.equal(percentUsageStats(profile.usageSource, Date.parse(at('17'))).pointsPerHour, 5);
   assert.equal(estimateRemainingPercent(profile.usageSource, Date.parse(at('17'))), 90);
   assert.equal(estimateRemainingPercent(profile.usageSource, Date.parse('2026-12-20T17:00:00Z')), 0);
   assert.equal(estimateRemainingPercent(withProviderObservation(source, 'usd', 20, 120, at('17'))), null);

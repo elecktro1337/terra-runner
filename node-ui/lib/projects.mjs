@@ -29,6 +29,8 @@ export function normalizeProjects(settings) {
     project.instructions = validateProjectInstructionsPath(candidate) ? DEFAULT_PROJECT_INSTRUCTIONS : candidate;
     const harness = String(project?.integrationHarness || '').trim();
     project.integrationHarness = validateProjectIntegrationHarnessPath(harness) ? '' : harness;
+    const validator = String(project.roadmapValidator || '').trim();
+    project.roadmapValidator = validateProjectIntegrationHarnessPath(validator) ? '' : validator;
   }
   return projects;
 }

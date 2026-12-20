@@ -99,7 +99,7 @@ exit $LASTEXITCODE
         if (-not $runnerText.Contains($deadlineSetting)) { throw 'Expected the default ten-minute quota prompt deadline.' }
         $runnerPath = Join-Path $root 'terra-runner.ps1'
         [IO.File]::WriteAllText($runnerPath, $runnerText.Replace($deadlineSetting, '$responseTimeout = [timespan]::FromSeconds(2)'))
-        foreach ($file in 'terra-core.psm1','terra-prompt.md','terra-worker.ps1') {
+        foreach ($file in 'terra-core.psm1','terra-roadmap.psm1','terra-prompt.md','terra-worker.ps1') {
             Copy-Item -LiteralPath (Join-Path $runnerRoot $file) -Destination $root
         }
     }

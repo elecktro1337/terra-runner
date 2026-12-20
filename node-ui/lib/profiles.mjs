@@ -49,8 +49,7 @@ export function withProviderObservation(source, unit, remaining, maxAgeMinutes, 
   };
 }
 
-export function estimateRemainingPercent(source, now = Date.now()) {
-  if (source?.unit !== 'percent') return null;
+export function percentUsageStats(source, now = Date.now()) {
   const readings = percentObservations(source).filter(reading => Date.parse(reading.observedAt) <= now);
   let totalDrop = 0;
   let totalTime = 0;
@@ -64,9 +63,15 @@ export function estimateRemainingPercent(source, now = Date.now()) {
       totalTime += Date.parse(current.observedAt) - Date.parse(previous.observedAt);
     }
   }
-  if (!totalTime) return null;
+  return { readings, pointsPerHour: totalTime ? totalDrop * 3600000 / totalTime : null };
+}
+
+export function estimateRemainingPercent(source, now = Date.now()) {
+  if (source?.unit !== 'percent') return null;
+  const { readings, pointsPerHour } = percentUsageStats(source, now);
+  if (pointsPerHour === null) return null;
   const latest = readings.at(-1);
-  return Math.max(0, latest.remaining - (totalDrop / totalTime) * (now - Date.parse(latest.observedAt)));
+  return Math.max(0, latest.remaining - pointsPerHour * (now - Date.parse(latest.observedAt)) / 3600000);
 }
 
 export function snapshotFreshness(profile, now = Date.now()) {

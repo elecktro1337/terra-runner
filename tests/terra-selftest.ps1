@@ -428,5 +428,10 @@ finally {
     Remove-Item Env:TERRA_MOCK_PROVIDER_INVALID_OUTPUT_ONCE -ErrorAction SilentlyContinue
     Remove-Item Env:TERRA_MOCK_STATE_DIR -ErrorAction SilentlyContinue
     Remove-Item Env:TERRA_MOCK_BLOCKED -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+    if (Test-Path -LiteralPath $tempRoot) {
+        $resolved = (Resolve-Path -LiteralPath $tempRoot).ProviderPath
+        if ($resolved -eq $tempRoot -and (Split-Path -Leaf $resolved) -match '^terra-runner-test-[a-f0-9]{32}$') {
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+        }
+    }
 }

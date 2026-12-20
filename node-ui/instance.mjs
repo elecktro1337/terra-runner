@@ -141,7 +141,8 @@ async function run(mode, limit = 1) {
   const footer = new LiveFooter(process.stdout, controls); const status = new LiveStatusBlock(process.stdout, header.statusRow, 1); const liveHeader = new LiveHeaderBlock(process.stdout, header.liveHeaderRow);
   const liveAttached = footer.enabled && status.enabled; let frame = 0; const frames = ['-', '\\', '|', '/']; let stage = mode === 'continuous' ? 'Preparing Autopilot' : 'Preparing iteration'; let detail = ''; let iterationStarted = Date.now(); let eventFile = ''; let eventLines = 0; let toolCount = 0; let checkCount = 0; let activity = ''; let iterationLabel = ''; let selectedTask = ''; let control = ''; let controlNotice = ''; let liveRoadmap = roadmap; let lastTask = ''; let lastCommit = null; const completedIterations = [];
   const statusText = () => `${chalk.cyan(frames[frame++ % frames.length])} ${stage} · ${durationText(Date.now() - iterationStarted)}`;
-  const renderStatus = () => status.render(statusText(), detail, completedIterations, controlNotice);
+  let roadmapBlockers = [];
+  const renderStatus = () => status.render(statusText(), detail, roadmapBlockers.length ? roadmapBlockers : completedIterations, controlNotice);
   const renderHeader = () => liveHeader.render([...developmentHeaderRows({ project, profile: instance.profile || {}, command: header.command, roadmap: liveRoadmap, includeTerraLimits: false, run: { elapsedSeconds: elapsedSecondsSince(runStartedAt), lastTask, lastCommit } }), rule]);
   if (liveAttached) { process.stdout.write('\x1b[?25l'); renderHeader(); renderStatus(); footer.render(); }
   else { console.log(`  ${statusText()}`); console.log(`  ${controls}`); }
@@ -170,14 +171,15 @@ async function run(mode, limit = 1) {
       if (!line.startsWith('__TERRA_UI__')) continue;
       try {
         const event = JSON.parse(line.slice('__TERRA_UI__'.length));
+        if (event.type === 'iteration-started') roadmapBlockers = [];
         if (event.type === 'iteration-started') { eventFile = event.eventsFile || ''; eventLines = 0; toolCount = 0; checkCount = 0; activity = ''; selectedTask = ''; iterationStarted = Date.now(); iterationLabel = event.total == null ? `Iteration ${event.iteration}` : `Iteration ${event.iteration} of ${event.total}`; const queue = event.autopilotReady == null ? '' : ` | queue ${event.autopilotReady} ready${event.autopilotCooldown ? `, ${event.autopilotCooldown} cooldown` : ''}${event.autopilotRecovering ? `, ${event.autopilotRecovering} recovering` : ''}`; stage = `${iterationLabel} | ${event.taskId || 'selecting actionable task'} | ${event.pending} tasks pending${queue}`; detail = ''; }
         if (event.type === 'recovery-finished') { stage = 'Recovered interrupted Terra work'; detail = `Recovery commit ${event.recoveryCommit || 'created and pushed'}`; }
         if (event.type === 'project-branch-prepared') { stage = 'Preparing Autopilot repository'; detail = `Work branch ${event.branch || 'configured branch'} ${event.action || 'prepared'}`; }
         if (event.type === 'network-waiting') { stage = `Waiting for ${event.source || 'network'} connection`; detail = `Retry ${event.attempt || 1}; next check in ${event.delaySeconds || '?'}s`; }
         if (event.type === 'provider-retry-waiting') { stage = 'Waiting before provider retry'; detail = `Retry ${event.attempt || 1}/${event.maximumAttempts || '?'}; next attempt in ${event.delaySeconds || '?'}s`; }
         if (event.type === 'autopilot-task-deferred') { stage = 'Autopilot selecting another task'; detail = `${event.taskId || 'Task'}: ${event.reason || 'no verified progress'}`; }
-        if (event.type === 'autopilot-waiting') { stage = 'Autopilot waiting for recovery'; detail = `${event.reason || 'All tasks cooling down'}; next check in ${event.delaySeconds || '?'}s`; }
-        if (event.type === 'autopilot-queue') { stage = 'Autopilot waiting for recovery'; detail = `Queue: ${event.ready || 0} ready, ${event.cooldown || 0} cooling down, ${event.recovering || 0} recovering; next check in ${event.nextAttemptSeconds || '?'}s`; }
+        if (event.type === 'autopilot-queue') roadmapBlockers = Array.isArray(event.blocked) ? event.blocked : [];
+        if (event.type === 'autopilot-waiting') { stage = `Autopilot checks again in ${event.delaySeconds || '?'}s`; detail = roadmapBlockers.length ? `${roadmapBlockers.length} blocked` : event.reason || 'All tasks cooling down'; }
         if (event.type === 'runner-failed') runnerFailure = String(event.reason || 'runner-internal-error');
         if (event.type === 'iteration-heartbeat') { stage = `Iteration ${event.iteration} | working`; }
         if (event.type === 'iteration-finished') { completedIterations.push(`${event.stoppedReason ? chalk.yellow('!') : chalk.green('✓')} ${completedIterationText(event)}`); lastTask = (Array.isArray(event.completedTaskIds) && event.completedTaskIds.find(Boolean)) || selectedTask || event.taskId || lastTask; lastCommit = Array.isArray(event.commits) ? event.commits[0] || lastCommit : lastCommit; stage = control ? 'Finalizing requested stop' : 'Preparing next iteration'; detail = ''; void readRoadmapProgress(project).then(next => { liveRoadmap = next; if (liveAttached) renderHeader(); }); if (liveAttached) renderHeader(); }

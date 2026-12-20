@@ -75,7 +75,8 @@ Describe 'Terra Runner safe command dispatch' {
         $worker | Should Match 'Do not read, print, copy, pass, or edit \.env credentials'
         $source = Get-Content -LiteralPath $runner -Raw
         $source | Should Match 'function Resolve-ProjectIntegrationHarnessFile'
-        $source | Should Match 'Configured integration harness was not found'
+        $source | Should Match 'Configured \$Label was not found'
+        $source | Should Match "'integration harness'"
         $source | Should Match "'-IntegrationHarnessFile'"
     }
     It 'creates a normal hooked WIP checkpoint only after a clean worker result' {
@@ -118,7 +119,7 @@ Describe 'Terra Runner safe command dispatch' {
         $prompt | Should Match 'TERRA_TASK_DEFERRED: <task ID>'
         $prompt | Should Match 'Stay within the selected task''s direct scope'
         $source = Get-Content -LiteralPath $runner -Raw
-        $source | Should Match 'Get-PendingRoadmapLeafTasks'
+        $source | Should Match 'Get-TerraRoadmapAvailability'
         $source | Should Match 'autopilot-state\.json'
         $source | Should Match 'autopilot-task-deferred'
     }

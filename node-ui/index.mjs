@@ -9,7 +9,7 @@ import inquirer from 'inquirer';
 import chalk from 'chalk';
 import figlet from 'figlet';
 import ora from 'ora';
-import { defaultApiLimits, estimateRemainingPercent, isLocalModel, migrateProfiles, modelProvider, modelsForProfile, profileFrom, snapshotFreshness, splitModelVariant, withProviderObservation } from './lib/profiles.mjs';
+import { defaultApiLimits, estimateRemainingPercent, isLocalModel, migrateProfiles, modelProvider, modelsForProfile, percentUsageStats, profileFrom, snapshotFreshness, splitModelVariant, withProviderObservation } from './lib/profiles.mjs';
 import { DEFAULT_PROJECT_INSTRUCTIONS, normalizeProjects, validateProjectId, validateProjectInstructionsPath, validateProjectIntegrationHarnessPath } from './lib/projects.mjs';
 import { dailyReports, latestIterationSummary, iterationSummariesSince, projectDataRoot } from './lib/reports.mjs';
 import { DIRECT_ROUTE_ID, PROXY_PROTOCOLS, activeProxyRoute, normalizeProxy, redactedRoute, validateProxyRoute } from './lib/proxy.mjs';
@@ -171,6 +171,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   let quotaPrompt = null;
   let quotaPromptController = null;
   let runnerClosed = false;
+  let roadmapBlockers = [];
   const providerNotices = [];
   const controls = chalk.gray('Controls: [S] stop after this iteration  |  [X] emergency stop current iteration  |  [Ctrl+C] safe stop');
   const footer = new LiveFooter(process.stdout, controls);
@@ -179,7 +180,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   const spinnerFrames = ['-', '\\', '|', '/']; let frame = 0;
   const statusText = () => `${chalk.cyan(spinnerFrames[frame++ % spinnerFrames.length])} ${stage} · ${durationText(Date.now() - iterationStarted)}`;
   const renderStatus = () => {
-    if (!quotaPromptController) status.render(statusText(), checkpoint, completedIterations, controlNotice);
+    if (!quotaPromptController) status.render(statusText(), checkpoint, roadmapBlockers.length ? roadmapBlockers : completedIterations, controlNotice);
   };
   const renderHeader = () => {
     if (!quotaPromptController) liveHeader.render([...developmentHeaderRows({ project, profile, command: header.command, roadmap: liveRoadmap, limitText: limitSummary(profile), run: { elapsedSeconds: elapsedSecondsSince(started), lastTask, lastCommit } }), rule]);
@@ -265,6 +266,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
           try {
             const event = JSON.parse(line.slice('__TERRA_UI__'.length));
             if (event.type === 'iteration-started') {
+              roadmapBlockers = [];
               eventFile = event.eventsFile || ''; eventLines = 0; toolCount = 0; checkCount = 0; activity = ''; selectedTask = ''; iterationStarted = Date.now();
               iterationLabel = event.total == null ? `Iteration ${event.iteration}` : `Iteration ${event.iteration} of ${event.total}`;
               checkpoint = '';
@@ -275,7 +277,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
               if (event.type === 'project-branch-prepared') { checkpoint = `Work branch ${event.branch || 'configured branch'} ${event.action || 'prepared'}`; stage = 'Preparing Autopilot repository'; }
               if (event.type === 'provider-retry-waiting') { checkpoint = `Provider interrupted the response; retry ${event.attempt || 1}/${event.maximumAttempts || '?'}`; stage = `Waiting ${event.delaySeconds || '?'}s before provider retry`; }
               if (event.type === 'autopilot-task-deferred') { checkpoint = `${event.taskId || 'Task'} deferred: ${event.reason || 'no verified progress'}`; stage = 'Autopilot selecting another task'; }
-              if (event.type === 'autopilot-waiting') { iterationStarted = Date.now(); checkpoint = event.reason || 'All tasks are cooling down'; stage = `Autopilot waiting ${event.delaySeconds || '?'}s before recovery`; }
+              if (event.type === 'autopilot-waiting') { iterationStarted = Date.now(); checkpoint = roadmapBlockers.length ? `${roadmapBlockers.length} blocked` : event.reason || 'All tasks are cooling down'; stage = `Autopilot checks again in ${event.delaySeconds || '?'}s`; }
               if (event.type === 'provider-quota-refresh-required') {
                 eventFile = '';
                 iterationStarted = Date.now();
@@ -298,7 +300,11 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
               if (event.type === 'provider-quota-below-reserve') {
                 providerNotices.push(chalk.yellow(`Autopilot stopped: ${event.reason}`));
               }
-              if (event.type === 'autopilot-queue') { checkpoint = `Queue: ${event.ready || 0} ready, ${event.cooldown || 0} cooling down, ${event.recovering || 0} recovering`; stage = `Autopilot waiting ${event.nextAttemptSeconds || '?'}s before recovery`; }
+              if (event.type === 'autopilot-queue') { roadmapBlockers = Array.isArray(event.blocked) ? event.blocked : []; }
+              if (event.type === 'roadmap-package-applied') { checkpoint = `Roadmap package applied: ${event.packageId}`; }
+              if (event.type === 'roadmap-package-rejected') providerNotices.push(chalk.yellow(`Roadmap package ${event.file} rejected. ${event.reason}`));
+              if (event.type === 'roadmap-plan-saved') { checkpoint = `Saved subtasks for ${event.taskId}`; }
+              if (event.type === 'roadmap-plan-rejected') providerNotices.push(chalk.yellow(`Plan for ${event.taskId} rejected. ${event.reason}`));
               if (event.type === 'iteration-finished') {
                 eventFile = ''; activity = ''; iterationStarted = Date.now();
                 const completed = `${event.stoppedReason ? chalk.yellow('!') : chalk.green('✓')} ${completedIterationText(event)}`;
@@ -595,15 +601,28 @@ async function configureModel(settings, profile) {
   profile.provider = modelProvider(model);
   await save(settings);
 }
+async function showSnapshotHistory(profile) {
+  const { readings, pointsPerHour } = percentUsageStats(profile.usageSource);
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  console.log(chalk.bold('\nPERCENTAGE SNAPSHOT HISTORY'));
+  console.log(`  Average usage   ${pointsPerHour === null ? 'Insufficient readings' : `${pointsPerHour.toFixed(2)} percentage points/hour`}`);
+  for (const reading of readings.reverse()) {
+    console.log(`  ${date.format(new Date(reading.observedAt))}   ${reading.remaining}%`);
+  }
+  if (!readings.length) console.log(chalk.gray('  No manual percentage readings yet.'));
+  await pause();
+}
 async function profileScreen(settings, profile) {
   while (true) {
     header(settings); console.log(chalk.bold('PROFILE DETAILS')); console.log(`  Model      ${chalk.cyan(profile.model)}`); console.log(`  Account    ${profile.credentialLabel || 'Not selected'}`); console.log(`  Storage    ${authStore(settings, profile.authStoreId)?.name || profile.authStoreId || 'not applicable'}`); console.log(`  Type       ${profile.policy}`); console.log(`  Reasoning  ${profile.reasoningVariant || 'provider default'}`); console.log(`  Limits     ${limitSummary(profile)} ${chalk.gray('(main-window runs only)')}`); console.log(`  Data       ${usageSourceSummary(profile)}\n`);
     const canDelete = settings.openCode.profiles.length > 1;
     const actions = [{ name: 'Change model', value: 'model' }, { name: 'Configure account type', value: 'type' }, { name: 'Configure reasoning', value: 'reasoning' }];
     if (profile.policy !== 'local') actions.push({ name: 'Configure provider snapshot', value: 'snapshot' }, { name: 'Configure limits', value: 'policy' });
+    if (profile.policy !== 'local' && (profile.usageSource?.unit === 'percent' || profile.usageSource?.percentHistory?.length)) actions.push({ name: 'Percentage snapshot history', value: 'snapshot-history' });
     if (profile.policy === 'api' && profile.usageSource?.unit === 'usd') actions.push({ name: 'Configure local OpenCode cost estimate', value: 'cost-estimate' });
     if (canDelete) actions.push({ name: chalk.red('Remove this profile'), value: 'remove' });
     const action = await pick('Profile actions', actions);
+    if (action === 'snapshot-history') { await showSnapshotHistory(profile); continue; }
     if (!action) return; if (action === 'model') await configureModel(settings, profile); if (action === 'type') await configureType(settings, profile); if (action === 'reasoning') await configureReasoning(settings, profile); if (action === 'snapshot') await configureSnapshot(settings, profile); if (action === 'policy') await configureLimitPolicy(settings, profile); if (action === 'cost-estimate') await configureOpenCodeCostEstimate(settings, profile);
     if (action === 'remove' && await yesNo(`Remove profile '${profile.model}'? This does not disconnect or delete the OpenCode account.`)) {
       settings.openCode.profiles = settings.openCode.profiles.filter(item => item.id !== profile.id);
@@ -653,7 +672,7 @@ async function authStoresMenu(settings) {
 }
 async function chooseRunIterationLimit() {
   while (true) {
-    const raw = String(await input({ message: 'Autopilot iterations (0 = until roadmap complete or Stop)', default: '0' })).trim();
+    const raw = String(await input({ message: 'Autopilot iterations (0 = keep running and wait for queued tasks)', default: '0' })).trim();
     if (!raw) return null;
     if (/^\d+$/.test(raw) && Number(raw) <= 1000) return Number(raw);
     console.log(chalk.yellow('Enter a whole number from 0 to 1000, or leave blank to go back.'));
@@ -715,7 +734,7 @@ async function startDispatcherInstance(settings, project, profile, launch) {
   launcher.unref();
   console.log(chalk.green(`Project instance '${project.id}' is opening in a separate terminal.`)); return pause();
 }
-async function runInMainWindow(settings, command, project, profile, maxIterations) {
+async function runInMainWindow(settings, command, project, profile, maxIterations, allowInteractiveTasks) {
   const snapshotRelevant = profile.policy !== 'local' && profile.limitPolicy?.mode !== 'unlimited';
   if (snapshotRelevant) { let freshness = snapshotFreshness(profile); if (!freshness.ok) { if (!(await refreshSnapshotBeforeRun(settings, profile, freshness))) return; freshness = snapshotFreshness(profile); if (!freshness.ok) { console.log(chalk.red(`Snapshot is still not ready: ${freshness.detail}`)); return pause(); } } }
   const label = command === 'dry-run' ? 'Run a dry run' : command === 'continuous' ? `Start Autopilot${maxIterations ? ` for up to ${maxIterations} iteration(s)` : ''}` : 'Run one iteration';
@@ -725,6 +744,7 @@ async function runInMainWindow(settings, command, project, profile, maxIteration
   catch (error) { console.log(chalk.red(error.message)); return pause(); }
   const args = ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'terra-runner.ps1'), '-Project', project.id, '-ProfileId', profile.id, '-Config', configPath];
   if (effectiveProfile.authStoreId) args.push('-AuthStoreId', effectiveProfile.authStoreId);
+  if (allowInteractiveTasks) args.push('-AllowInteractiveTasks');
   if (command === 'dry-run') args.push('-DryRun'); else { args.push('-UiEvents', '-ClearControlFlags', command === 'continuous' ? '-Continuous' : '-Once'); if (command === 'continuous') args.push(maxIterations > 0 ? '-MaxIterations' : '-UnlimitedIterations', ...(maxIterations > 0 ? [String(maxIterations)] : [])); }
   if (command === 'continuous' && profile.policy === 'oauth-managed' && snapshotRelevant && process.stdin.isTTY) args.push('-PromptForQuotaRefresh');
   const roadmap = await readRoadmapProgress(project);
@@ -739,9 +759,10 @@ async function developmentMenu(settings) {
     if (command === 'instances') { await instancesMenu(settings); continue; }
     const selected = await chooseDevelopmentLaunch(settings, command); if (!selected) continue;
     if (!(await ensureProjectInstructionsForLaunch(settings, selected.project))) continue;
-    const launch = { command, maxIterations: selected.maxIterations };
+    const allowInteractiveTasks = command !== 'dry-run' && await yesNo('Allow tasks that require a local interactive window?');
+    const launch = { command, maxIterations: selected.maxIterations, allowInteractiveTasks };
     if (selected.target === 'instance') { if (await yesNo(`Open '${selected.project.id}' in a separate terminal and start ${command === 'continuous' ? 'Autopilot' : command}?`)) await startDispatcherInstance(settings, selected.project, selected.profile, launch); continue; }
-    await runInMainWindow(settings, command, selected.project, selected.profile, selected.maxIterations);
+    await runInMainWindow(settings, command, selected.project, selected.profile, selected.maxIterations, allowInteractiveTasks);
   }
 }
 async function instancesMenu(settings) {
@@ -889,7 +910,9 @@ async function editProject(settings, project, isNew = false) {
   const instructionsError = validateProjectInstructionsPath(instructions); if (instructionsError) { console.log(chalk.red(instructionsError)); return pause(); }
   const integrationHarness = (await input({ message: 'Integration harness PowerShell path (optional)', default: project.integrationHarness || '' })).trim();
   const harnessError = validateProjectIntegrationHarnessPath(integrationHarness); if (harnessError) { console.log(chalk.red(harnessError)); return pause(); }
-  const updated = { id, path: projectPath, branch, roadmap, progress, instructions, integrationHarness };
+  const roadmapValidator = (await input({ message: 'Roadmap validator PowerShell path (optional, enables planning)', default: project.roadmapValidator || '' })).trim();
+  const validatorError = validateProjectIntegrationHarnessPath(roadmapValidator); if (validatorError) { console.log(chalk.red(validatorError)); return pause(); }
+  const updated = { ...project, id, path: projectPath, branch, roadmap, progress, instructions, integrationHarness, roadmapValidator };
   if (isNew) projects.push(updated); else Object.assign(project, updated);
   await save(settings); console.log(chalk.green(`Project '${id}' saved.`)); return pause();
 }
@@ -911,10 +934,17 @@ async function projectsMenu(settings) {
       { name: 'Edit project configuration', value: 'edit' },
       { name: 'Open project instructions', value: 'instructions' },
       { name: 'Open roadmap', value: 'roadmap' },
+      { name: 'Show roadmap inbox path', value: 'roadmap-inbox' },
       { name: 'Open progress', value: 'progress' },
       { name: chalk.red('Remove project configuration'), value: 'remove' }
     ]);
     if (detail === 'edit') await editProject(settings, project);
+    if (detail === 'roadmap-inbox') {
+      const inbox = path.join(projectDataRoot(settings, project, configPath), 'roadmap-inbox');
+      await fs.mkdir(inbox, { recursive: true });
+      console.log(inbox);
+      await pause();
+    }
     if (detail === 'instructions') {
       try { const result = await createOrOpenProjectInstructions(project, true); console.log(chalk.green(`${result.created ? 'Created and opened' : 'Opened'} ${result.filename} in Notepad.`)); if (result.created) console.log(chalk.yellow('Save the file; the next Development worker commits it unchanged before task work.')); }
       catch (error) { console.log(chalk.red(`Could not open instructions: ${error.message}`)); }

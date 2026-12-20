@@ -42,6 +42,8 @@ param(
     [switch]$UnlimitedIterations,
     [switch]$SkipProviderSnapshotGuard,
     [switch]$PromptForQuotaRefresh,
+    [switch]$AllowInteractiveTasks,
+    [string]$QueueRoadmapPackage = '',
     [ValidateRange(0, 1000)][int]$MaxIterations = 0
 )
 class TerraQuotaRefreshRequired : System.Exception {
@@ -61,6 +63,7 @@ $Invariant = [System.Globalization.CultureInfo]::InvariantCulture
 $script:quotaRefreshDeferredUntil = [DateTimeOffset]::MinValue
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Import-Module (Join-Path $ScriptDir 'terra-core.psm1') -Force -ErrorAction Stop
+Import-Module (Join-Path $ScriptDir 'terra-roadmap.psm1') -Force -ErrorAction Stop
 $Config = Resolve-TerraConfigPath -Config $Config -Portable:$Portable -InstallRoot $ScriptDir
 if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) {
     throw "Configuration not found: $Config. Start Terra Runner without CLI arguments to run Setup Wizard."
@@ -109,18 +112,29 @@ function Assert-ProjectInstructionsFile([string]$Repository, $Instructions) {
         throw "Project instructions file is required: $relative. Create it from Projects before Development."
     }
 }
-function Resolve-ProjectIntegrationHarnessFile([string]$Repository, $ProjectConfig) {
-    $relative = [string](Read-Member $ProjectConfig 'integrationHarness')
+function Resolve-ProjectScript([string]$Repository, [string]$Relative, [string]$Label) {
     if ([string]::IsNullOrWhiteSpace($relative)) { return $null }
-    if ([IO.Path]::IsPathRooted($relative) -or -not $relative.EndsWith('.ps1',[StringComparison]::OrdinalIgnoreCase)) { throw 'Integration harness must be a relative PowerShell .ps1 path inside the project.' }
+    if ([IO.Path]::IsPathRooted($relative) -or -not $relative.EndsWith('.ps1',[StringComparison]::OrdinalIgnoreCase)) { throw "$Label must be a relative PowerShell .ps1 path inside the project." }
     $segments = @($relative -split '[\\/]')
-    if ($segments | Where-Object { $_ -eq '..' }) { throw 'Integration harness path must not leave the project directory.' }
+    if ($segments | Where-Object { $_ -eq '..' }) { throw "$Label path must not leave the project directory." }
     $base = [IO.Path]::GetFullPath($Repository).TrimEnd([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar)
     $filename = [IO.Path]::GetFullPath((Join-Path $base $relative))
     $prefix = $base + [IO.Path]::DirectorySeparatorChar
-    if (-not $filename.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Integration harness path must stay inside the project directory.' }
-    if (-not (Test-Path -LiteralPath $filename -PathType Leaf)) { throw "Configured integration harness was not found: $relative" }
+    if (-not $filename.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw "$Label path must stay inside the project directory." }
+    if (-not (Test-Path -LiteralPath $filename -PathType Leaf)) { throw "Configured $Label was not found: $relative" }
     return [pscustomobject]@{ Path=$filename; Relative=([IO.Path]::GetRelativePath($base,$filename).Replace('\\','/')) }
+}
+function Resolve-ProjectIntegrationHarnessFile([string]$Repository, $ProjectConfig) {
+    return Resolve-ProjectScript $Repository ([string](Read-Member $ProjectConfig 'integrationHarness')) 'integration harness'
+}
+function Assert-PlainProjectPath([string]$Repository, [string]$Relative) {
+    $current = $Repository
+    foreach ($segment in $Relative -split '[\\/]') {
+        $current = Join-Path $current $segment
+        if ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Roadmap files and validators must use regular paths inside the project.'
+        }
+    }
 }
 function Test-OnlyProjectInstructionsChanges([string]$Repository, $Instructions) {
     # Compare Git's own porcelain output instead of parsing filenames ourselves:
@@ -637,44 +651,74 @@ function Count-Pending([string]$RoadmapFile, [string]$TaskIdPattern = '') {
     }
     return $count
 }
-function Get-NextPendingRoadmapTask([string]$RoadmapFile, [string]$TaskIdPattern = '') {
-    $idPattern = if ([string]::IsNullOrWhiteSpace($TaskIdPattern)) { '[A-Za-z][A-Za-z0-9_]{1,31}-\d{2,}' } else { $TaskIdPattern }
-    # ReadAllLines closes the stream before an early return. ReadLines keeps a
-    # lazy enumerator open on Windows and could prevent the worker from editing
-    # the selected roadmap file.
-    foreach ($line in [System.IO.File]::ReadAllLines($RoadmapFile)) {
-        if (-not (Test-RoadmapTask $line $false $TaskIdPattern)) { continue }
-        $id = ''; try { $match = [regex]::Match($line,$idPattern); if ($match.Success) { $id = $match.Value } } catch { }
-        $title = ($line -replace '^\s*-\s*\[ \]\s*','' -replace '\s+',' ').Trim()
-        if ($title.Length -gt 140) { $title = $title.Substring(0,140) + '...' }
-        return [pscustomobject]@{ Id=$id; Title=$title; Blockers=@() }
+function Read-RoadmapPackage([string]$Path) {
+    $item = Get-Item -LiteralPath $Path
+    if ($item.PSIsContainer -or $item.Length -gt 128KB -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected a local JSON file of at most 128 KiB.' }
+    $package = [IO.File]::ReadAllText($item.FullName) | ConvertFrom-Json -AsHashtable -Depth 15 -NoEnumerate
+    if ($package -isnot [Collections.IDictionary] -or $package['projectId'] -cne $Project -or [string]$package['packageId'] -cnotmatch '^[a-z0-9][a-z0-9_-]{0,63}$') {
+        throw 'Package needs the matching projectId and a lowercase packageId.'
     }
-    return [pscustomobject]@{ Id=''; Title=''; Blockers=@() }
+    if ($package['tasks'] -isnot [array] -or -not $package['tasks'].Count) { throw 'Package needs a nonempty tasks array.' }
+    return $package
 }
-function Get-PendingRoadmapLeafTasks([string]$RoadmapFile, [string]$TaskIdPattern = '') {
-    $idPattern = if ([string]::IsNullOrWhiteSpace($TaskIdPattern)) { '[A-Za-z][A-Za-z0-9_]{1,31}-\d{2,}' } else { $TaskIdPattern }
-    $all = @()
-    foreach ($line in [System.IO.File]::ReadAllLines($RoadmapFile)) {
-        if (-not (Test-RoadmapTask $line $false $TaskIdPattern)) { continue }
-        $id = ''; try { $match = [regex]::Match($line,$idPattern); if ($match.Success) { $id = $match.Value.ToUpperInvariant() } } catch { }
-        if (-not $id) { continue }
-        $indent = ([regex]::Match($line,'^\s*').Value).Length
-        $title = ($line -replace '^\s*-\s*\[ \]\s*','' -replace '\s+',' ').Trim()
-        if ($title.Length -gt 140) { $title = $title.Substring(0,140) + '...' }
-        $all += [pscustomobject]@{ Id=$id; Title=$title; Indent=$indent }
+function Save-TerraRoadmapCommit([string]$Path, [string]$Expected, [string]$Candidate, [string]$Subject, [string]$Receipt = '') {
+    $relative = [IO.Path]::GetRelativePath($repo,$Path).Replace('\','/')
+    if ($relative -match '^(\.\./|\.git(?:/|$))' -or [IO.Path]::IsPathRooted($relative)) { throw 'Roadmap must be inside the project worktree.' }
+    Assert-PlainProjectPath $repo $relative
+    [void](Invoke-Cli 'git' @('-C',$repo,'ls-files','--error-unmatch','--',$relative) $repo)
+    if ((Invoke-Cli 'git' @('-C',$repo,'status','--porcelain') $repo).Trim() -or [IO.File]::ReadAllText($Path) -cne $Expected) {
+        throw 'Project or roadmap changed before the roadmap commit.'
     }
-    # A checkbox with nested pending checkboxes is a parent, never an
-    # executable Autopilot work item. This keeps a detailed roadmap stable.
-    $result = @()
-    for ($index=0; $index -lt $all.Count; $index++) {
-        $parent = $all[$index]; $hasChild = $false
-        for ($next=$index+1; $next -lt $all.Count; $next++) {
-            if ($all[$next].Indent -le $parent.Indent) { break }
-            $hasChild = $true; break
+    $head = Get-Head $repo
+    $original = [IO.File]::ReadAllBytes($Path)
+    $bom = $original.Length -ge 3 -and $original[0] -eq 239 -and $original[1] -eq 187 -and $original[2] -eq 191
+    try {
+        [IO.File]::WriteAllText($Path,$Candidate,[Text.UTF8Encoding]::new($bom))
+        [void](Invoke-Cli 'git' @('-C',$repo,'add','--',$relative) $repo)
+        [void](Invoke-Cli 'git' @('-C',$repo,'diff','--cached','--check','--',$relative) $repo)
+        $arguments = @('-C',$repo,'commit','-m',$Subject)
+        if ($Receipt) { $arguments += @('-m',$Receipt) }
+        [void](Invoke-Cli 'git' ($arguments + @('--',$relative)) $repo)
+    } catch {
+        if ((Get-Head $repo) -eq $head -and [IO.File]::ReadAllText($Path) -ceq $Candidate) {
+            [IO.File]::WriteAllBytes($Path,$original)
+            [void](Invoke-Cli 'git' @('-C',$repo,'restore','--staged','--',$relative) $repo)
         }
-        if (-not $hasChild) { $result += $parent }
+        throw
     }
-    return @($result)
+}
+function Apply-RoadmapInbox {
+    $inbox = Join-Path $projectData 'roadmap-inbox'
+    if (-not (Test-Path -LiteralPath $inbox -PathType Container)) { return }
+    foreach ($file in (Get-ChildItem -LiteralPath $inbox -File -Filter '*.json' | Sort-Object CreationTimeUtc,Name)) {
+        if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $abortPath)) { return }
+        try {
+            $package = Read-RoadmapPackage $file.FullName
+            $packageId = $package['packageId']
+            $payload = $package['tasks'] | ConvertTo-Json -Depth 15 -Compress -AsArray
+            $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($payload)))
+            $receiptPrefix = "Terra-Package: $packageId "
+            $receipt = "$receiptPrefix$hash"
+            $previous = Invoke-Cli 'git' @('-C',$repo,'log','-1','--format=%b','--fixed-strings',"--grep=$receiptPrefix") $repo
+            if ($previous.Trim()) {
+                if (-not (($previous -split '\r?\n') -ccontains $receipt)) { throw 'This packageId already identifies different tasks.' }
+                $candidate = $null
+            } else {
+                $current = Read-TerraRoadmap ([IO.File]::ReadAllText($roadmap)) $taskIdPattern
+                $candidate = Add-TerraRoadmapTasks $current $package['tasks'] $taskIdPattern
+            }
+        } catch {
+            Write-Warning "Roadmap package '$($file.Name)' rejected: $($_.Exception.Message)"
+            Write-UiEvent 'roadmap-package-rejected' @{ file=$file.Name; reason=$_.Exception.Message }
+            [IO.File]::Move($file.FullName, "$($file.FullName).rejected", $true)
+            continue
+        }
+        if ($null -ne $candidate) {
+            Save-TerraRoadmapCommit $roadmap $current.Text $candidate "docs(terra): queue $packageId" $receipt
+            Write-UiEvent 'roadmap-package-applied' @{ packageId=$packageId; commit=(Get-Head $repo) }
+        }
+        [IO.File]::Move($file.FullName, "$($file.FullName).applied", $true)
+    }
 }
 function Get-AutopilotState([string]$ProjectData) {
     $path = Join-Path $ProjectData 'autopilot-state.json'
@@ -801,6 +845,38 @@ function Get-WorkerSelectedTaskId([string]$EventsFile, [string]$RoadmapFile) {
         }
     }
     return ''
+}
+function Get-WorkerRoadmapMessage([string]$EventsFile, [string]$Name) {
+    $messages = [Collections.Generic.List[string]]::new()
+    foreach ($line in [IO.File]::ReadLines($EventsFile)) {
+        try { $event = ConvertFrom-Json -InputObject $line -AsHashtable } catch { continue }
+        if ((Read-Member $event 'type') -ne 'text') { continue }
+        $text = [string](Read-Member (Read-Member $event 'part') 'text')
+        foreach ($match in [regex]::Matches($text,"(?m)^\s*${Name}:[ \t]*(.+?)\s*$")) {
+            $messages.Add($match.Groups[1].Value.Trim())
+        }
+    }
+    if ($messages.Count -eq 1) { return $messages[0] }
+    return ''
+}
+function Save-AssignedRoadmapPlan([string]$Proposal, $Validator, [string]$TaskId) {
+    $plan = ConvertFrom-Json -InputObject $Proposal -AsHashtable -Depth 15 -NoEnumerate
+    if ($plan -isnot [Collections.IDictionary] -or $plan['parentId'] -cne $TaskId) { throw 'Planning proposal does not name the assigned task.' }
+    $current = Read-TerraRoadmap ([IO.File]::ReadAllText($roadmap)) $taskIdPattern
+    $candidate = Add-TerraRoadmapTasks $current $plan['tasks'] $taskIdPattern $TaskId
+    Assert-PlainProjectPath $repo $Validator.Relative
+    [void](Invoke-Cli 'git' @('-C',$repo,'ls-files','--error-unmatch','--',$Validator.Relative) $repo)
+    $headBeforeValidation = Get-Head $repo
+    $candidatePath = Join-Path $projectData "roadmap-plan-$([guid]::NewGuid().ToString('N')).md"
+    [IO.File]::WriteAllText($candidatePath,$candidate)
+    try {
+        $shell = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+        try { [void](Invoke-Cli $shell @('-NoProfile','-NonInteractive','-File',$Validator.Path,'-RoadmapPath',$candidatePath,'-TaskId',$TaskId) $repo) }
+        catch { throw 'The project roadmap validator rejected the proposal.' }
+        if ((Get-Head $repo) -ne $headBeforeValidation) { throw 'Roadmap validator changed the project HEAD.' }
+        if ([IO.File]::ReadAllText($candidatePath) -cne $candidate) { throw 'Roadmap validator changed the candidate.' }
+        Save-TerraRoadmapCommit $roadmap $current.Text $candidate "docs(terra): plan $TaskId"
+    } finally { Remove-Item -LiteralPath $candidatePath -Force }
 }
 function Rotate-ProjectLogs([string]$LogsDirectory, $Settings) {
     if (-not (Test-Path -LiteralPath $LogsDirectory)) { return }
@@ -1342,6 +1418,16 @@ if ([string]::IsNullOrWhiteSpace($openCode)) { throw 'openCodeCommand is require
 $logRoot = [string]$cfg.logs.root
 if (-not [System.IO.Path]::IsPathRooted($logRoot)) { $logRoot = Join-Path (Split-Path -Parent $Config) $logRoot }
 $projectData = Join-Path $logRoot $Project
+if ($QueueRoadmapPackage) {
+    $package = Read-RoadmapPackage $QueueRoadmapPackage
+    $inbox = Join-Path $projectData 'roadmap-inbox'
+    Ensure-Directory $inbox
+    $entry = Join-Path $inbox "$($package['packageId'])-$([guid]::NewGuid().ToString('N')).json"
+    Save-Json "$entry.tmp" $package
+    [IO.File]::Move("$entry.tmp",$entry)
+    Write-Host "Queued roadmap package: $entry"
+    return
+}
 $logsPath = Join-Path $projectData 'logs'
 $runtimeRoot = Join-Path (Split-Path -Parent $Config) 'runtime'
 $requiresProjectInstructions = [bool]($Once -or $Continuous -or $DryRun)
@@ -1362,6 +1448,7 @@ if ($InstanceId -or $ProfileId) {
         if (-not (Test-Path -LiteralPath $instancePath -PathType Leaf)) { throw "Instance '$InstanceId' was not found." }
         $instance = Get-Content -LiteralPath $instancePath -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable -Depth 30
         if ([string](Read-Member $instance 'projectId') -ne $Project) { throw 'Instance project does not match -Project.' }
+        $AllowInteractiveTasks = [bool](Read-Member (Read-Member $instance 'launch') 'allowInteractiveTasks')
         $profile = Read-Member $instance 'profile'
         if ($null -eq $profile) { throw 'Instance profile snapshot is missing.' }
     } else {
@@ -1574,6 +1661,7 @@ try {
         $projectInstructions = Resolve-ProjectInstructionsFile $repo $projectConfig
         Assert-ProjectInstructionsFile $repo $projectInstructions
         $projectIntegrationHarness = Resolve-ProjectIntegrationHarnessFile $repo $projectConfig
+        $roadmapValidator = Resolve-ProjectScript $repo ([string](Read-Member $projectConfig 'roadmapValidator')) 'roadmap validator'
     }
     $initialGitStatus = Invoke-Cli 'git' @('-C',$repo,'status','--porcelain') $repo
     $instructionsAreOnlyChange = $requiresProjectInstructions -and (Test-OnlyProjectInstructionsChanges $repo $projectInstructions)
@@ -1643,12 +1731,7 @@ try {
         return
     }
     if ($null -ne $activeProxyRoute) { $proxyBridge = Start-TerraProxyBridge $activeProxyRoute; Write-Host "Proxy route enabled for this Terra run: $($proxyBridge.Display)" }
-    try { $initialUsage = if ($limitsEnabled) { Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot } else { New-UntrackedSnapshot } }
-    catch [TerraQuotaRefreshRequired] {
-        $initialUsage = Wait-ForQuotaRefresh $_.Exception.Message
-        if ($null -eq $initialUsage) { return }
-    }
-    if ($limitsEnabled) { Show-Usage $initialUsage $profileBudget } else { Write-Host 'Terra budget, quota, and snapshot controls are disabled for this dispatcher instance.' }
+    if (-not $limitsEnabled) { Write-Host 'Terra budget, quota, and snapshot controls are disabled for this dispatcher instance.' }
     Rotate-ProjectLogs $logsPath $cfg.logs
     Rotate-Reports $projectData $cfg.logs
     if (Test-Path -LiteralPath $stopPath) { throw "STOP flag exists: $stopPath. Use -ClearStop after review." }
@@ -1687,11 +1770,48 @@ try {
                 if ($null -ne $recovery -and $recovery.Commit) { Write-UiEvent 'recovery-finished' @{ recoveryCommit=$recovery.Commit } }
             }
         }
+        try { $map = Read-TerraRoadmap ([IO.File]::ReadAllText($roadmap)) $taskIdPattern }
+        catch {
+            if (-not $Continuous) { throw }
+            if (Wait-AutopilotDelay 5 $stopPath $abortPath $_.Exception.Message) { break }
+            $i--
+            continue
+        }
+        if ((Test-Path -LiteralPath (Join-Path $projectData 'roadmap-inbox') -PathType Container) -and
+            -not (Invoke-Cli 'git' @('-C',$repo,'status','--porcelain') $repo).Trim()) {
+            $beforeInbox = Get-Head $repo
+            Apply-RoadmapInbox
+            if ((Get-Head $repo) -ne $beforeInbox) {
+                $published = Wait-ForGitRemotePublish $repo $branch $maxPushRetries $pushRetryDelaySeconds $stopPath $abortPath
+                if ($published.Interrupted) { break }
+                if (-not $published.Success) { throw "Roadmap package commits are local: $($published.Error)" }
+                $map = Read-TerraRoadmap ([IO.File]::ReadAllText($roadmap)) $taskIdPattern
+            }
+        }
+        $availability = Get-TerraRoadmapAvailability $map $AllowInteractiveTasks
+        $pending = Count-Pending $roadmap $taskIdPattern
+        $autopilotTasks = $availability.Ready
+        $autopilotQueue = if ($Continuous) { Get-AutopilotQueueStatus $autopilotTasks $autopilotState } else { $null }
+        $plannedTask = if ($Continuous) { Get-AutopilotTask $autopilotTasks $autopilotState } else { $autopilotTasks | Select-Object -First 1 }
+        if ($null -eq $plannedTask) {
+            $reason = if ($availability.Blocked.Count) { $availability.Blocked -join '; ' }
+                elseif ($autopilotTasks.Count) { 'Eligible tasks are cooling down or recovering' }
+                elseif ($pending) { 'No pending checkbox has a selectable roadmap ID' }
+                elseif ($Continuous) { 'Roadmap complete; waiting for new tasks in the project inbox' }
+                else { 'Roadmap complete' }
+            if (-not $Continuous) { Write-Host $reason; Write-UiEvent 'no-actionable-task' @{ pending=$pending; reason=$reason }; break }
+            $waitSeconds = [Math]::Min(5,(Get-AutopilotWaitSeconds $autopilotTasks $autopilotState))
+            Write-UiEvent 'autopilot-queue' @{ ready=$autopilotQueue.ready; active=$autopilotQueue.active; cooldown=$autopilotQueue.cooldown; recovering=$autopilotQueue.recovering; blocked=@($availability.Blocked); nextAttemptSeconds=$waitSeconds }
+            if (Wait-AutopilotDelay $waitSeconds $stopPath $abortPath $reason) { break }
+            $i--
+            continue
+        }
         try {
             $usageBefore = if ($limitsEnabled) { Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot } else { New-UntrackedSnapshot }
         } catch [TerraQuotaRefreshRequired] {
             $usageBefore = Wait-ForQuotaRefresh $_.Exception.Message
             if ($null -eq $usageBefore) { break }
+            if ($Continuous) { $i--; continue }
         } catch {
             if (-not $Continuous) { throw }
             $waitResult = Wait-AutopilotDelay 300 $stopPath $abortPath 'waiting for provider usage or quota information to recover'
@@ -1715,28 +1835,12 @@ try {
                 continue
             }
         }
-        $pending = Count-Pending $roadmap $taskIdPattern
-        if ($pending -eq 0) { Write-Host 'No pending roadmap checkbox tasks found. Stopping.'; break }
-        $autopilotTasks = if ($Continuous) { @(Get-PendingRoadmapLeafTasks $roadmap $taskIdPattern) } else { @() }
-        $autopilotQueue = if ($Continuous) { Get-AutopilotQueueStatus $autopilotTasks $autopilotState } else { $null }
-        $plannedTask = if ($Continuous) { Get-AutopilotTask $autopilotTasks $autopilotState } else { Get-NextPendingRoadmapTask $roadmap $taskIdPattern }
-        if ($Continuous -and $null -eq $plannedTask) {
-            $waitSeconds = Get-AutopilotWaitSeconds $autopilotTasks $autopilotState
-            Write-UiEvent 'autopilot-queue' @{ ready=$autopilotQueue.ready; active=$autopilotQueue.active; cooldown=$autopilotQueue.cooldown; recovering=$autopilotQueue.recovering; nextAttemptSeconds=$waitSeconds }
-            $waitResult = Wait-AutopilotDelay $waitSeconds $stopPath $abortPath 'all remaining leaf tasks are cooling down or recovering'
-            if ($waitResult -eq 'ABORT') { Write-Host 'ABORT detected while Autopilot was waiting.'; break }
-            if ($waitResult -eq 'STOP') { Write-Host 'STOP detected while Autopilot was waiting.'; break }
-            $i--
-            continue
-        }
-        if ([string]::IsNullOrWhiteSpace($plannedTask.Id)) {
-            Write-Host 'No selectable technical roadmap task was found. Stopping before OpenCode starts.' -ForegroundColor Yellow
-            Write-UiEvent 'no-actionable-task' @{ pending=$pending; reason='no-actionable-roadmap-task' }
-            break
-        }
         # The file is user-owned and versioned. Re-check it before every worker
         # so a newly committed project rule applies to the next iteration.
         Assert-ProjectInstructionsFile $repo $projectInstructions
+        $canPlan = $Continuous -and $null -ne $roadmapValidator -and -not $plannedTask.Children.Count
+        $planningIteration = $canPlan -and [bool](Read-Member $autopilotState['tasks'][$plannedTask.Id] 'planRequested') -and
+            -not (Invoke-Cli 'git' @('-C',$repo,'status','--porcelain') $repo).Trim()
         $headBefore = Get-Head $repo
         $doneBefore = Count-Completed $roadmap $taskIdPattern
         $runId = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -1748,7 +1852,7 @@ try {
         $summaryPath = $prefix + '.summary.json'
         [System.IO.File]::WriteAllText($eventsPath,'')
         [System.IO.File]::WriteAllText($stderrPath,'')
-        [void](Write-TerraRecoveryMarker $projectData $runId $branch $headBefore)
+        if (-not $planningIteration) { [void](Write-TerraRecoveryMarker $projectData $runId $branch $headBefore) }
         Write-Host "Iteration $i/$maxCycles [$runId], pending tasks: $pending"
         Write-UiEvent 'iteration-started' @{ iteration=$i; total=$(if ($UnlimitedIterations) { $null } else { $maxCycles }); runId=$runId; pending=$pending; taskId=$plannedTask.Id; taskTitle=$plannedTask.Title; eventsFile=$eventsPath; autopilotReady=$(if ($null -ne $autopilotQueue) { $autopilotQueue.ready } else { $null }); autopilotCooldown=$(if ($null -ne $autopilotQueue) { $autopilotQueue.cooldown } else { $null }); autopilotRecovering=$(if ($null -ne $autopilotQueue) { $autopilotQueue.recovering } else { $null }) }
         $begin = Get-Date
@@ -1768,6 +1872,9 @@ try {
                 '-EventsFile',$eventsPath,'-ErrorFile',$stderrPath,'-Agent',([string]$cfg.agent),'-Model',([string]$cfg.model),
                 '-AssignedTaskId',$plannedTask.Id)
             if ($Continuous) { $argsList += '-Autopilot' }
+            if ($plannedTask.Mode -eq 'interactive') { $argsList += '-InteractiveTask' }
+            if ($canPlan) { $argsList += '-AllowPlanning' }
+            if ($planningIteration) { $argsList += '-PlanningOnly' }
             if ($null -ne $projectIntegrationHarness) { $argsList += @('-IntegrationHarnessFile',$projectIntegrationHarness.Path) }
             if ($InstanceId -or $ProfileId) { $argsList += '-Standalone' }
             if ($null -ne $proxyBridge) { $argsList += @('-ProxyUrl',$proxyBridge.Url,'-NoProxy',$proxyBridge.NoProxy,'-CaFile',$proxyBridge.CaFile) }
@@ -1879,6 +1986,34 @@ try {
         $gitStatus = ''
         try { $gitStatus = Invoke-Cli 'git' @('-C',$repo,'status','--porcelain') $repo }
         catch { if (-not $termination) { $termination = "git-status-error: $($_.Exception.Message)" } }
+        $planRequested = $false; $planSaved = $false; $planRejection = ''
+        if ($planningIteration -and ($gitStatus.Trim() -or $headAfter -ne $headBefore)) {
+            Clear-TerraRecoveryMarker $projectData
+            throw 'The planning worker changed the project. Its changes require review before development can continue.'
+        }
+        if ($canPlan -and -not $gitStatus.Trim() -and $headAfter -eq $headBefore -and $exitCode -eq 0 -and -not $termination) {
+            $matchedAssignment = (Get-WorkerSelectedTaskId $eventsPath $roadmap) -ceq $plannedTask.Id
+            if ($planningIteration) {
+                try {
+                    if (-not $matchedAssignment) { throw 'Planning result is missing the assigned task marker.' }
+                    Save-AssignedRoadmapPlan (Get-WorkerRoadmapMessage $eventsPath 'TERRA_PLAN_JSON') $roadmapValidator $plannedTask.Id
+                    $headAfter = Get-Head $repo
+                    $planSaved = $true
+                    Write-UiEvent 'roadmap-plan-saved' @{ taskId=$plannedTask.Id; commit=$headAfter }
+                } catch {
+                    $planRejection = 'project-roadmap-plan-rejected'
+                    Write-Warning "Plan for $($plannedTask.Id) rejected: $($_.Exception.Message)"
+                    Write-UiEvent 'roadmap-plan-rejected' @{ taskId=$plannedTask.Id; reason=$_.Exception.Message }
+                    if ((Get-Head $repo) -ne $headBefore -or (Invoke-Cli 'git' @('-C',$repo,'status','--porcelain') $repo).Trim()) {
+                        Clear-TerraRecoveryMarker $projectData
+                        throw 'Roadmap validation changed the project. Review it before continuing.'
+                    }
+                }
+            } elseif ($matchedAssignment -and (Get-WorkerRoadmapMessage $eventsPath 'TERRA_PLAN_REQUIRED') -ceq $plannedTask.Id) {
+                $planRequested = $true
+                Write-UiEvent 'roadmap-plan-requested' @{ taskId=$plannedTask.Id }
+            }
+        }
         $mayCheckpoint = $gitStatus.Trim() -ne '' -and $initialWorktreeClean -and $exitCode -eq 0 -and $eventErrors -eq 0 -and -not $termination
         if ($mayCheckpoint) {
             $checkpointTask = Get-WorkerSelectedTaskId $eventsPath $roadmap
@@ -1952,15 +2087,19 @@ try {
         $autopilotDelay = 0
         if ($Continuous) {
             $completedAssignedTask = @($completedIds) -contains $plannedTask.Id
-            if ($completedAssignedTask) {
+            if ($completedAssignedTask -or $planSaved) {
                 Clear-AutopilotTask $autopilotState $plannedTask.Id
+            } elseif ($planRequested) {
+                Set-AutopilotTaskActive $autopilotState $plannedTask.Id
+                $autopilotState['tasks'][$plannedTask.Id]['planRequested'] = $true
             } elseif ($termination -eq 'provider-quota-refresh-required') {
                 Set-AutopilotTaskActive $autopilotState $plannedTask.Id
             } elseif (-not $autopilotSelectionMismatch -and -not $autopilotUnexpectedCompletion -and $implementationProgressNow -and $uncompletedImplementationIterations -lt $maxUncompletedImplementationIterations) {
                 Set-AutopilotTaskActive $autopilotState $plannedTask.Id
             } else {
-                $deferReason = if ($termination) { $termination } elseif ($autopilotSelectionMismatch) { 'selected-task-marker-missing-or-mismatched' } elseif ($autopilotUnexpectedCompletion) { 'completed-a-task-outside-runner-assignment' } elseif ($docsOnlyNow) { 'documentation-only-result' } elseif ($noTasksReported) { 'worker-reported-no-actionable-task' } elseif ($implementationProgressNow) { 'partial-implementation-window-exhausted' } else { 'no-verified-task-progress' }
+                $deferReason = if ($termination) { $termination } elseif ($planRejection) { $planRejection } elseif ($autopilotSelectionMismatch) { 'selected-task-marker-missing-or-mismatched' } elseif ($autopilotUnexpectedCompletion) { 'completed-a-task-outside-runner-assignment' } elseif ($docsOnlyNow) { 'documentation-only-result' } elseif ($noTasksReported) { 'worker-reported-no-actionable-task' } elseif ($implementationProgressNow) { 'partial-implementation-window-exhausted' } else { 'no-verified-task-progress' }
                 $autopilotDelay = if ($termination) { Set-AutopilotTaskRecovering $autopilotState $plannedTask.Id $deferReason } else { Set-AutopilotTaskCooldown $autopilotState $plannedTask.Id $deferReason }
+                if ($planningIteration) { $autopilotState['tasks'][$plannedTask.Id]['planRequested'] = $true }
                 $autopilotDeferred = $true
                 Write-UiEvent 'autopilot-task-deferred' @{ taskId=$plannedTask.Id; reason=$deferReason; delaySeconds=$autopilotDelay }
             }
@@ -1997,6 +2136,7 @@ try {
             elapsedSeconds = [Math]::Round(($ended-$begin).TotalSeconds,1)
             branch = $branch; exitCode = $exitCode; stoppedReason = $termination
             plannedTaskId = $plannedTask.Id; plannedTaskTitle = $plannedTask.Title
+            planningIteration = $planningIteration; roadmapPlanSaved = $planSaved
             selectedTaskId = $selectedTaskId; selectedTaskTitle = $selectedTaskTitle
             displayTaskId = $displayTaskId; displayTaskTitle = $displayTaskTitle
             headBefore = $headBefore; headAfter = $headAfter
