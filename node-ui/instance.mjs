@@ -12,7 +12,7 @@ import figlet from 'figlet';
 import { clearInstanceControls, instanceRunnerFailure, isTerminalInstance, readInstance, requestInstanceControl, updateInstance } from './lib/runtime.mjs';
 import { activeProxyRoute } from './lib/proxy.mjs';
 import { LiveFooter, LiveHeaderBlock, LiveStatusBlock } from './lib/live-footer.mjs';
-import { developmentHeaderRows, elapsedSecondsSince } from './lib/run-display.mjs';
+import { developmentHeaderRows, elapsedSecondsSince, formatDuration, formatRunStopReason } from './lib/run-display.mjs';
 import { readRoadmapProgress } from './lib/roadmap.mjs';
 import { completedIterationText } from './lib/iteration-history.mjs';
 import { instanceOutcome, instanceReportRows } from './lib/instance-outcome.mjs';
@@ -34,7 +34,6 @@ const confirm = options => inquirer.prompt([{ type: 'confirm', name: 'value', ..
 const rule = chalk.gray('─'.repeat(76));
 const controls = chalk.gray('Controls: [S] stop after this iteration  |  [X] emergency stop current iteration  |  [Ctrl+C] safe stop');
 function clear() { if (process.stdout.isTTY) process.stdout.write('\x1Bc'); }
-function durationText(milliseconds) { const seconds = Math.max(0, Math.floor(milliseconds / 1000)); return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`; }
 async function resolveCommand(name) {
   if (path.isAbsolute(name) || /[\\/]/.test(name)) return name;
   if (process.platform !== 'win32') return name;
@@ -84,7 +83,7 @@ function limitSummary(profile = {}) {
 }
 function runnerFailureText(reason, stderr, code) {
   if (reason === 'project-git-repository-required') return 'The configured project folder is not a Git repository. Initialize Git in that folder or select the repository root.';
-  return reason && reason !== 'runner-internal-error' ? reason : instanceRunnerFailure(stderr, code);
+  return reason && reason !== 'runner-internal-error' ? formatRunStopReason(reason) : instanceRunnerFailure(stderr, code);
 }
 function activityFromEvent(event) {
   if (event?.type !== 'tool_use') return '';
@@ -140,7 +139,7 @@ async function run(mode, limit = 1) {
   const header = renderRunHeader(settings, project, instance.profile || {}, command, roadmap);
   const footer = new LiveFooter(process.stdout, controls); const status = new LiveStatusBlock(process.stdout, header.statusRow, 1); const liveHeader = new LiveHeaderBlock(process.stdout, header.liveHeaderRow);
   const liveAttached = footer.enabled && status.enabled; let frame = 0; const frames = ['-', '\\', '|', '/']; let stage = mode === 'continuous' ? 'Preparing Autopilot' : 'Preparing iteration'; let detail = ''; let iterationStarted = Date.now(); let eventFile = ''; let eventLines = 0; let toolCount = 0; let checkCount = 0; let activity = ''; let iterationLabel = ''; let selectedTask = ''; let control = ''; let controlNotice = ''; let liveRoadmap = roadmap; let lastTask = ''; let lastCommit = null; const completedIterations = [];
-  const statusText = () => `${chalk.cyan(frames[frame++ % frames.length])} ${stage} · ${durationText(Date.now() - iterationStarted)}`;
+  const statusText = () => `${chalk.cyan(frames[frame++ % frames.length])} ${stage} · ${formatDuration(elapsedSecondsSince(iterationStarted))}`;
   let roadmapBlockers = [];
   const renderStatus = () => status.render(statusText(), detail, roadmapBlockers.length ? roadmapBlockers : completedIterations, controlNotice);
   const renderHeader = () => liveHeader.render([...developmentHeaderRows({ project, profile: instance.profile || {}, command: header.command, roadmap: liveRoadmap, includeTerraLimits: false, run: { elapsedSeconds: elapsedSecondsSince(runStartedAt), lastTask, lastCommit } }), rule]);

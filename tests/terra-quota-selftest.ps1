@@ -1,5 +1,5 @@
 # Offline quota-refresh regression. The mock worker and Git origin are local.
-param([ValidateSet('Reply','Timeout','Threshold','OAuthRejected','OAuthBilled')][string]$Scenario = 'Reply')
+param([ValidateSet('Reply','Timeout','Threshold','OAuthRejected','OAuthBilled','OAuthRegionRestricted')][string]$Scenario = 'Reply')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $runnerRoot = Split-Path -Parent $PSScriptRoot
@@ -31,7 +31,8 @@ function Start-FixtureRunner([bool]$Interactive, [string]$Instance = '') {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $arguments = @('-NoProfile','-File',$runnerPath,'-Project','quota-test','-Config',$configPath,'-Continuous','-MaxIterations','1','-UiEvents')
+    $maxIterations = if ($Scenario -eq 'OAuthRegionRestricted') { '2' } else { '1' }
+    $arguments = @('-NoProfile','-File',$runnerPath,'-Project','quota-test','-Config',$configPath,'-Continuous','-MaxIterations',$maxIterations,'-UiEvents')
     if ($Instance) { $arguments += @('-InstanceId',$Instance) } else { $arguments += @('-ProfileId','mock-profile') }
     if ($Interactive) { $arguments += '-PromptForQuotaRefresh' }
     foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
@@ -40,6 +41,7 @@ function Start-FixtureRunner([bool]$Interactive, [string]$Instance = '') {
     $info.Environment['TERRA_MOCK_SOURCE_DB'] = Join-Path $root 'source.db'
     if ($Scenario -eq 'OAuthRejected') { $info.Environment['TERRA_MOCK_OAUTH_SWITCH_NOOP'] = '1' }
     if ($Scenario -eq 'OAuthBilled') { $info.Environment['TERRA_MOCK_OAUTH_BILLED'] = '1' }
+    if ($Scenario -eq 'OAuthRegionRestricted') { $info.Environment['TERRA_QUOTA_FIXTURE_REGION_RESTRICTED'] = '1' }
     return [Diagnostics.Process]::Start($info)
 }
 
@@ -61,6 +63,11 @@ try {
 param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)
 $ErrorActionPreference = 'Stop'
 $marker = $env:TERRA_QUOTA_FIXTURE_MARKER
+if ($Rest -contains 'run' -and $Rest -notcontains '--help' -and $env:TERRA_QUOTA_FIXTURE_REGION_RESTRICTED -eq '1') {
+    '{"type":"text","part":{"text":"TERRA_SELECTED_TASK: NTD-0001"}}'
+    '{"type":"error","error":{"type":"provider.auth","status":403,"message":"Forbidden","response":{"body":"{\"error\":{\"code\":\"unsupported_country_region_territory\"}}"}}}'
+    exit 1
+}
 if ($Rest -contains 'run' -and $Rest -notcontains '--help' -and -not [IO.File]::Exists($marker)) {
     [IO.File]::WriteAllText($marker,'waiting for quota deadline')
     '{"type":"text","part":{"text":"TERRA_SELECTED_TASK: NTD-0001"}}'
@@ -86,7 +93,7 @@ exit $LASTEXITCODE
         id='mock-profile'; provider='openai'; credentialId='mock-oauth'; credentialLabel='Mock OAuth'
         policy='oauth-managed'; model='openai/mock'; limitPolicy=[ordered]@{mode='critical'}; usageSource=$quota
     })
-    if ($Scenario -eq 'OAuthBilled') {
+    if ($Scenario -in @('OAuthBilled','OAuthRegionRestricted')) {
         $quota.maxAgeMinutes = 120
         [IO.File]::WriteAllText((Join-Path $root 'wait-once'),'skip the quota interruption fixture')
     }
@@ -124,6 +131,21 @@ exit $LASTEXITCODE
             throw 'Unexpected simulated cost must terminate the OAuth run.'
         }
         Write-Host 'PASS: simulated billable usage terminates the OAuth run.'
+        return
+    }
+    if ($Scenario -eq 'OAuthRegionRestricted') {
+        if (!$child.WaitForExit(20000) -or $child.ExitCode -eq 0) { throw 'A regional restriction must stop Autopilot.' }
+        $transcript = $out.GetAwaiter().GetResult()
+        $events = @($transcript -split '\r?\n' | Where-Object { $_.StartsWith('__TERRA_UI__') } | ForEach-Object { $_.Substring('__TERRA_UI__'.Length) | ConvertFrom-Json -AsHashtable })
+        $failure = @($events | Where-Object { $_.type -eq 'runner-failed' })
+        $finished = @($events | Where-Object { $_.type -eq 'iteration-finished' })
+        if ($failure.Count -ne 1 -or $failure[0].reason -ne 'provider-region-restricted' -or
+            $finished.Count -ne 1 -or $finished[0].stoppedReason -ne 'provider-region-restricted' -or
+            @($events | Where-Object { $_.type -eq 'iteration-started' }).Count -ne 1 -or
+            $err.GetAwaiter().GetResult() -notmatch 'current region \(HTTP 403\)') {
+            throw 'The regional restriction must be reported without an OAuth login error or a second model start.'
+        }
+        Write-Host 'PASS: a simulated provider 403 regional restriction stops OAuth Autopilot with the regional diagnosis.'
         return
     }
     if (!$child.WaitForExit(20000) -or $child.ExitCode -eq 0 -or $err.GetAwaiter().GetResult() -notmatch 'Provider snapshot is stale') {

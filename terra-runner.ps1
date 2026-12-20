@@ -52,6 +52,9 @@ class TerraQuotaRefreshRequired : System.Exception {
 class TerraOAuthVerificationFailed : System.Exception {
     TerraOAuthVerificationFailed([string]$Message) : base($Message) {}
 }
+class TerraProviderRegionRestricted : System.Exception {
+    TerraProviderRegionRestricted() : base('The provider denied access from the current region (HTTP 403).') {}
+}
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7+ is required. Run with pwsh.' }
@@ -501,6 +504,7 @@ function Save-TerraWipCheckpoint([string]$Directory, [string]$Branch, [string]$R
 }
 function Get-EventErrors([string]$EventsFile) {
     $streamErrors = 0
+    $regionRestricted = $false
     $streamErrorTypes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $toolErrorIds = [System.Collections.Generic.HashSet[string]]::new()
     $verificationIds = [System.Collections.Generic.HashSet[string]]::new()
@@ -519,6 +523,12 @@ function Get-EventErrors([string]$EventsFile) {
             $error = Read-Member $event 'error'
             $errorType = [string](Read-Member $error 'type')
             if (-not [string]::IsNullOrWhiteSpace($errorType)) { [void]$streamErrorTypes.Add($errorType) }
+            if ($errorType -eq 'provider.auth' -and (Read-Member $error 'status') -eq 403) {
+                $message = [string](Read-Member $error 'message')
+                $body = [string](Read-Member (Read-Member $error 'response') 'body')
+                if ($message.TrimEnd('.') -eq 'Country, region, or territory not supported' -or
+                    $body -match '"code"\s*:\s*"unsupported_country_region_territory"') { $regionRestricted = $true }
+            }
         }
         $part = Read-Member $event 'part'
         if ($eventType -eq 'tool_use') {
@@ -553,6 +563,7 @@ function Get-EventErrors([string]$EventsFile) {
     }
     return [pscustomobject]@{
         Errors = $streamErrors; ErrorTypes = @($streamErrorTypes | ForEach-Object { $_ }); ToolErrors = $toolErrorIds.Count
+        RegionRestricted = $regionRestricted
         ToolErrorExamples = @($toolExamples.ToArray()); NoTasks = $noTasks; NoTaskMessage = $noTaskMessage
         VerificationCommands = $verificationIds.Count; VerificationCommandErrors = $verificationErrors
         VerificationExamples = @($verificationExamples.ToArray())
@@ -2004,6 +2015,7 @@ try {
         $doneAfter = Count-Completed $roadmap $taskIdPattern
         $eventErrors = 0
         $eventErrorTypes = @()
+        $providerRegionRestricted = $false
         $toolErrors = 0
         $toolErrorExamples = @()
         $verificationCommandsObserved = 0
@@ -2016,6 +2028,7 @@ try {
             $eventsReview = Get-EventErrors $eventsPath
             $eventErrors = $eventsReview.Errors
             $eventErrorTypes = @($eventsReview.ErrorTypes)
+            $providerRegionRestricted = $eventsReview.RegionRestricted
             $toolErrors = $eventsReview.ToolErrors
             $toolErrorExamples = @($eventsReview.ToolErrorExamples)
             $verificationCommandsObserved = $eventsReview.VerificationCommands
@@ -2034,8 +2047,9 @@ try {
         }
         $transientNetworkFailure = Test-TransientNetworkFailure $eventsPath $stderrPath
         $transientProviderFailure = if ($transientNetworkFailure) { $null } else { Get-TransientProviderFailure $eventsPath }
+        if (-not $termination -and $providerRegionRestricted) { $termination = 'provider-region-restricted' }
         if ($oauthRun -and -not $termination -and 'provider.auth' -in $eventErrorTypes) { $termination = 'oauth-provider-auth-rejected' }
-        if ($transientNetworkFailure -and $termination -notin @('provider-quota-refresh-required','oauth-unexpected-billed-usage','oauth-provider-auth-rejected')) { $termination = 'transient-tls-or-ssl-failure' }
+        if ($transientNetworkFailure -and $termination -notin @('provider-quota-refresh-required','oauth-unexpected-billed-usage','oauth-provider-auth-rejected','provider-region-restricted')) { $termination = 'transient-tls-or-ssl-failure' }
         if ($eventErrors -gt 0 -and -not $termination) { $termination = "opencode-reported-$eventErrors-errors" }
         $maxToolErrors = if ($null -ne (Read-Member $cfg.execution 'maxToolErrorsPerIteration')) { [int]$cfg.execution.maxToolErrorsPerIteration } else { 15 }
         if ($toolErrors -gt $maxToolErrors -and -not $termination) { $termination = "too-many-tool-errors-$toolErrors" }
@@ -2282,6 +2296,9 @@ try {
         if ($termination -eq 'oauth-provider-auth-rejected') {
             throw [TerraOAuthVerificationFailed]::new('The provider rejected the selected OAuth login. Terra stopped the run.')
         }
+        if ($termination -eq 'provider-region-restricted') {
+            throw [TerraProviderRegionRestricted]::new()
+        }
         if ($Continuous -and $termination -eq 'provider-quota-refresh-required') {
             if ($doneAfter -eq $doneBefore) { $i-- }
             continue
@@ -2333,6 +2350,7 @@ catch {
     $failureReason = 'runner-internal-error'
     if ($_.Exception -is [TerraQuotaRefreshRequired]) { $failureReason = 'provider-quota-refresh-required' }
     elseif ($_.Exception -is [TerraOAuthVerificationFailed]) { $failureReason = 'provider-oauth-verification-failed' }
+    elseif ($_.Exception -is [TerraProviderRegionRestricted]) { $failureReason = 'provider-region-restricted' }
     elseif ($_.Exception.Message -match 'not a git repository') { $failureReason = 'project-git-repository-required' }
     Write-UiEvent 'runner-failed' @{ reason=$failureReason }
     Write-Error ("Terra Runner internal error: " + $_.Exception.Message)

@@ -1,10 +1,4 @@
-function durationText(seconds) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const remainder = total % 60;
-  return hours ? `${hours}h ${String(minutes).padStart(2, '0')}m ${String(remainder).padStart(2, '0')}s` : `${minutes}m ${String(remainder).padStart(2, '0')}s`;
-}
+import { formatDuration, formatRunStopReason } from './run-display.mjs';
 
 export function formatInstanceTime(value) {
   if (!value) return 'unknown';
@@ -43,7 +37,7 @@ function formatSafetyReason(value, summary = {}) {
   if (/^roadmap-complete$/i.test(reason)) return 'Roadmap complete.';
   const docsOnly = reason.match(/^documentation-only-progress:\s*(\d+)/i);
   if (docsOnly) return `Safety stop — ${docsOnly[1]} consecutive iteration(s) changed no code or tests.`;
-  return reason;
+  return formatRunStopReason(reason);
 }
 
 export function runTotals(summaries = []) {
@@ -72,7 +66,7 @@ export function instanceOutcome(instance = {}, summary = null, roadmap = {}, run
   }
   // The runner records a terse process status as stopReason and a separately
   // redacted, actionable diagnosis as error. Prefer the diagnosis.
-  if (state === 'failed') reason = String(instance.error || reason || 'Runner failed.');
+  if (state === 'failed') reason = formatRunStopReason(String(instance.error || reason || 'Runner failed.'));
   if (state === 'stopped' || state === 'aborted') reason = formatSafetyReason(reason || String(summary?.stoppedReason || '') || (state === 'aborted' ? 'Emergency abort completed.' : 'Graceful stop completed.'), summary);
   const taskIds = Array.isArray(summary?.completedTaskIds) ? summary.completedTaskIds.filter(Boolean) : [];
   const run = runTotals(runSummaries);
@@ -90,7 +84,7 @@ export function instanceOutcome(instance = {}, summary = null, roadmap = {}, run
     kind, reason,
     roadmap: roadmap.available ? `${completed}/${total} complete  |  ${pending} pending${total ? `  |  ${((completed / total) * 100).toFixed(1)}%` : ''}` : '',
     task: lastTask,
-    duration: runElapsedSeconds == null ? '' : durationText(runElapsedSeconds),
+    duration: runElapsedSeconds == null ? '' : formatDuration(runElapsedSeconds),
     commit: latestCommit(summary) || latestCommit(priorUsefulSummary),
     runCompletedTasks: run.completed,
     runIterations: run.iterations

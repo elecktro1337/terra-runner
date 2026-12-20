@@ -1,7 +1,4 @@
-function durationText(seconds) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
-  return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`;
-}
+import { formatDuration } from './run-display.mjs';
 
 function compact(value, maximum) {
   const text = String(value || '').replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim();
@@ -22,5 +19,5 @@ export function completedIterationText(event = {}) {
   let title = compact(event.taskTitle, 42);
   if (taskId !== 'no completed task' && title.toLowerCase().startsWith(String(taskId).toLowerCase())) title = title.slice(String(taskId).length).replace(/^\s*[-—:]?\s*/, '');
   const task = title ? `${taskId}${more} — ${title}` : `${taskId}${more}`;
-  return `Iteration ${event.iteration ?? '?'} · ${task} · ${durationText(event.elapsedSeconds)} · ${commitHash(event)}`;
+  return `Iteration ${event.iteration ?? '?'} · ${task} · ${formatDuration(event.elapsedSeconds)} · ${commitHash(event)}`;
 }

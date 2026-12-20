@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { developmentHeaderRows, elapsedSecondsSince, profileSnapshotSummary } from '../lib/run-display.mjs';
+import { developmentHeaderRows, elapsedSecondsSince, formatDuration, formatRunStopReason, profileSnapshotSummary } from '../lib/run-display.mjs';
 
 const project = { id: 'example-project' };
 
@@ -63,4 +63,15 @@ test('calculates elapsed live-run time from persisted ISO timestamps', () => {
   assert.equal(elapsedSecondsSince('2026-11-06T12:00:00.000Z', now), 307);
   assert.equal(elapsedSecondsSince(now - 61_000, now), 61);
   assert.equal(elapsedSecondsSince('not-a-date', now), 0);
+});
+
+test('formats run durations at the hour boundary and beyond', () => {
+  assert.equal(formatDuration(3599.9), '59m 59s');
+  assert.equal(formatDuration(3600), '1h 00m 00s');
+  assert.equal(formatDuration(4813.6), '1h 20m 13s');
+});
+
+test('describes a regional provider stop separately from OAuth rejection', () => {
+  assert.match(formatRunStopReason('provider-region-restricted'), /current region \(HTTP 403\)/);
+  assert.equal(formatRunStopReason('oauth-provider-auth-rejected'), 'oauth-provider-auth-rejected');
 });

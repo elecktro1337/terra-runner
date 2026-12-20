@@ -16,7 +16,7 @@ import { DIRECT_ROUTE_ID, PROXY_PROTOCOLS, activeProxyRoute, normalizeProxy, red
 import { authStorePath, canFinalizeStalledInstance, cleanupLegacyReservations, clearTerminalInstances, createInstance, deleteTerminalInstance, isTerminalInstance, listInstances, normalizeRuntime, readInstance, requestInstanceControl, updateInstance } from './lib/runtime.mjs';
 import { LiveFooter, LiveHeaderBlock, LiveStatusBlock } from './lib/live-footer.mjs';
 import { selectedRoadmapTaskFromEvent } from './lib/task-selection.mjs';
-import { developmentHeaderRows, elapsedSecondsSince } from './lib/run-display.mjs';
+import { developmentHeaderRows, elapsedSecondsSince, formatDuration, formatRunStopReason } from './lib/run-display.mjs';
 import { readRoadmapProgress } from './lib/roadmap.mjs';
 import { instanceTerminalLauncher } from './lib/instance-launcher.mjs';
 import { ensureProjectAuthStore, isProjectManagedStore, readOpenCodeAuthAccounts, registerProjectManagedStore, removeProjectAuthStore } from './lib/project-auth-stores.mjs';
@@ -77,10 +77,6 @@ async function execute(name, commandArgs, cwd = root, inherited = false, extraEn
 async function protectSecret(value) {
   return new Promise((resolve, reject) => { const child = spawn('pwsh.exe', ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'terra-secret.ps1'), '-Action', 'Protect'], { stdio: ['pipe', 'pipe', 'pipe'] }); let out = '', err = ''; child.stdout.on('data', data => out += data); child.stderr.on('data', data => err += data); child.once('error', reject); child.once('close', code => code === 0 ? resolve(out.trim()) : reject(new Error(err.trim() || 'Could not protect proxy password.'))); child.stdin.end(value); });
 }
-function durationText(milliseconds) {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`;
-}
 function showRunSummary(summary, settings, project) {
   const completed = Array.isArray(summary?.completedTaskIds) ? summary.completedTaskIds : [];
   const changed = Number(summary?.doneAfter || 0) - Number(summary?.doneBefore || 0);
@@ -88,13 +84,13 @@ function showRunSummary(summary, settings, project) {
   const success = exit === 0 && !summary?.stoppedReason;
   console.log(`\n${success ? chalk.green.bold('ITERATION COMPLETE') : chalk.yellow.bold('ITERATION FINISHED WITH WARNINGS')}`);
   console.log(rule);
-  console.log(`  ${chalk.gray('Duration')}    ${durationText(Number(summary?.elapsedSeconds || 0) * 1000)}`);
+  console.log(`  ${chalk.gray('Duration')}    ${formatDuration(summary?.elapsedSeconds)}`);
   console.log(`  ${chalk.gray('Roadmap')}     ${changed > 0 ? chalk.green(`+${changed} completed`) : 'no tasks completed'}  │  ${summary?.pendingAfter ?? '?'} pending`);
   console.log(`  ${chalk.gray('Tasks')}       ${completed.length ? chalk.cyan(completed.join(', ')) : 'none recorded'}`);
   console.log(`  ${chalk.gray('Changes')}     ${summary?.codeFilesChanged ?? 0} code  │  ${summary?.testFilesChanged ?? 0} test files  │  ${summary?.documentationFilesChanged ?? 0} docs`);
   console.log(`  ${chalk.gray('Verification')} ${summary?.verificationCommandsObserved ?? 0} command(s) observed${Number(summary?.verificationCommandErrors || 0) ? chalk.yellow(` │ ${summary.verificationCommandErrors} reported error(s)`) : ''}`);
   if (Number(summary?.toolErrors || 0)) console.log(`  ${chalk.yellow('Attention')}   ${summary.toolErrors} tool error(s); inspect the iteration log before relying on the result.`);
-  if (summary?.stoppedReason) console.log(`  ${chalk.yellow('Stop reason')} ${summary.stoppedReason}`);
+  if (summary?.stoppedReason) console.log(`  ${chalk.yellow('Stop reason')} ${formatRunStopReason(summary.stoppedReason)}`);
   if (summary?.pushVerified === false) console.log(`  ${chalk.yellow('Git')}         push was not verified`);
   console.log(`  ${chalk.gray('Logs')}        ${path.join(projectDataRoot(settings, project, configPath), 'logs')}`);
   console.log(rule);
@@ -114,14 +110,14 @@ function showRunOverview(runs, settings, project) {
   console.log(`\n${success ? chalk.green.bold('DEVELOPMENT RUN COMPLETE') : chalk.yellow.bold('DEVELOPMENT RUN FINISHED WITH WARNINGS')}`);
   console.log(rule);
   console.log(`  ${chalk.gray('Iterations')} ${runs.length} completed`);
-  console.log(`  ${chalk.gray('Duration')}    ${durationText(elapsed * 1000)}`);
+  console.log(`  ${chalk.gray('Duration')}    ${formatDuration(elapsed)}`);
   console.log(`  ${chalk.gray('Roadmap')}     ${taskCount ? chalk.green(`+${taskCount} completed`) : 'no tasks completed'} | ${summary.pendingAfter ?? '?'} pending`);
   console.log(`  ${chalk.gray('Tasks')}       ${completed.length ? chalk.cyan(completed.join(', ')) : 'no task ID recorded'}`);
   console.log(`  ${chalk.gray('Changes')}     ${code} code | ${tests} test files | ${docs} docs`);
   console.log(`  ${chalk.gray('Verification')} ${checks} command(s) observed${checkErrors ? chalk.yellow(` | ${checkErrors} reported error(s)`) : ''}`);
   if (summary.quotaEstimatedSpendUSD != null) console.log(`  ${chalk.gray('Estimate')}    provider snapshot ${summary.quotaReportedRemaining} ${summary.quotaUnit} | local OpenCode spend $${Number(summary.quotaEstimatedSpendUSD).toFixed(4)} | estimated ${summary.quotaRemaining} ${summary.quotaUnit}`);
   if (toolErrors) console.log(`  ${chalk.yellow('Attention')}   ${toolErrors} tool error(s); inspect the iteration log before relying on the result.`);
-  if (summary.stoppedReason) console.log(`  ${chalk.yellow('Stop reason')} ${summary.stoppedReason}`);
+  if (summary.stoppedReason) console.log(`  ${chalk.yellow('Stop reason')} ${formatRunStopReason(summary.stoppedReason)}`);
   console.log(`  ${chalk.gray('Logs')}        ${path.join(projectDataRoot(settings, project, configPath), 'logs')}`);
   console.log(rule);
 }
@@ -187,7 +183,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   const status = new LiveStatusBlock(process.stdout, header.statusRow, 1);
   const liveHeader = new LiveHeaderBlock(process.stdout, header.liveHeaderRow);
   const spinnerFrames = ['-', '\\', '|', '/']; let frame = 0;
-  const statusText = () => `${chalk.cyan(spinnerFrames[frame++ % spinnerFrames.length])} ${stage} · ${durationText(Date.now() - iterationStarted)}`;
+  const statusText = () => `${chalk.cyan(spinnerFrames[frame++ % spinnerFrames.length])} ${stage} · ${formatDuration(elapsedSecondsSince(iterationStarted))}`;
   const renderStatus = () => {
     if (!quotaPromptController) status.render(statusText(), checkpoint, roadmapBlockers.length ? roadmapBlockers : completedIterations, controlNotice || quotaNotice);
   };
@@ -348,9 +344,9 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
       });
     });
     if (update) clearInterval(update); if (headerUpdate) clearInterval(headerUpdate); clearInterval(liveUpdate); cleanupControls(); if (liveAttached) process.stdout.off('resize', onResize); liveHeader.clear(); status.clear(); footer.clear(); if (liveAttached) process.stdout.write('\x1b[?25h'); clear();
-    if (result.code === 0) console.log(chalk.green(`✓ Development run finished · ${durationText(Date.now() - started)}`));
-    else console.log(chalk.red('x Development run could not start.'));
     const summaries = (await iterationSummariesSince(settings, project, configPath, started)).filter(summary => summary.id !== previousSummaryId);
+    if (result.code === 0) console.log(chalk.green(`✓ Development run finished · ${formatDuration(elapsedSecondsSince(started))}`));
+    else if (!summaries.length) console.log(chalk.red('x Development run could not start.'));
     if (summaries.length) showRunOverview(summaries, settings, project);
     else if (result.code !== 0) showRunnerFailure(result.stderr || result.stdout);
     for (const message of providerNotices) console.log(`  ${message}`);
@@ -674,7 +670,7 @@ async function authStoresMenu(settings) {
     }
     const store = authStore(settings, choice); if (!store || isProjectManagedStore(store)) continue;
     const action = await pick(`Storage: ${store.name}`, [
-      { name: 'Authenticate / add OpenCode account', value: 'login' }, { name: 'Refresh accounts and models', value: 'refresh' },
+      { name: 'Sign in and add a new OpenCode account', value: 'login' }, { name: 'Refresh saved accounts and models', value: 'refresh' },
       ...(store.kind === 'legacy-shared' ? [] : [{ name: chalk.yellow('Unlink from Terra configuration (credentials stay on disk)'), value: 'unlink' }])
     ]);
     if (action === 'login') { try { if (store.kind !== 'legacy-shared') await fs.mkdir(path.dirname(authStorePath(configPath, store.id)), { recursive: true }); await execute(settings.openCodeCommand || 'opencode', ['--standalone', 'auth', 'login'], root, true, storeEnvironment(store.id)); } catch (error) { console.log(chalk.red(error.message)); } await pause(); }

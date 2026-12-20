@@ -12,10 +12,14 @@ export function profileSnapshotSummary(profile = {}, now = Date.now()) {
   const age = hours ? `${hours}h ${minutes % 60}m ago` : `${minutes} min ago`;
   return { value, age };
 }
-function durationText(seconds) {
+export function formatDuration(seconds) {
   const total = Math.max(0, Math.floor(Number(seconds) || 0));
   const hours = Math.floor(total / 3600); const minutes = Math.floor((total % 3600) / 60); const remainder = total % 60;
   return hours ? `${hours}h ${String(minutes).padStart(2, '0')}m ${String(remainder).padStart(2, '0')}s` : `${minutes}m ${String(remainder).padStart(2, '0')}s`;
+}
+export function formatRunStopReason(reason) {
+  if (reason === 'provider-region-restricted') return 'Provider denied access from the current region (HTTP 403). Check where OpenAI is available before retrying.';
+  return reason;
 }
 export function elapsedSecondsSince(startedAt, now = Date.now()) {
   const started = typeof startedAt === 'number' ? startedAt : Date.parse(String(startedAt || ''));
@@ -49,6 +53,6 @@ export function developmentHeaderRows({ project, profile, command, roadmap = {},
     `  ${chalk.bold.cyan('Profile')}   ${chalk.white(account)} ${chalk.gray(`(${type})`)}  ${chalk.gray('│')}  ${chalk.cyan(profile.model || 'not selected')}  ${chalk.gray('│')}  ${chalk.bold('Reasoning')} ${chalk.magenta(reasoning)}`
   ];
   if (includeTerraLimits) rows.push(`  ${chalk.bold.cyan('Snapshot')}  ${chalk.yellow(snapshot.value)}${snapshot.age ? chalk.gray(`  │  ${snapshot.age}`) : ''}  ${chalk.gray('│')}  ${chalk.bold.cyan('Limits')}  ${chalk.yellow(limits)}  ${chalk.gray('│')}  OpenCode ${chalk.white(estimate)}`);
-  if (run) rows.push(`  ${chalk.bold.cyan('Run')}       ${chalk.white(durationText(run.elapsedSeconds))}  ${chalk.gray('│')}  ${chalk.bold.cyan('Last task')}  ${chalk.cyan(run.lastTask || '—')}  ${chalk.gray('│')}  ${chalk.bold.cyan('Last commit')}  ${chalk.gray(commitText(run.lastCommit))}`);
+  if (run) rows.push(`  ${chalk.bold.cyan('Run')}       ${chalk.white(formatDuration(run.elapsedSeconds))}  ${chalk.gray('│')}  ${chalk.bold.cyan('Last task')}  ${chalk.cyan(run.lastTask || '—')}  ${chalk.gray('│')}  ${chalk.bold.cyan('Last commit')}  ${chalk.gray(commitText(run.lastCommit))}`);
   return rows;
 }
