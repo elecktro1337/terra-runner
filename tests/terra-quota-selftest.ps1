@@ -1,5 +1,5 @@
 # Offline quota-refresh regression. The mock worker and Git origin are local.
-param([ValidateSet('Reply','Timeout','Threshold','OAuthRejected','OAuthBilled','OAuthRegionRestricted')][string]$Scenario = 'Reply')
+param([ValidateSet('Reply','Timeout','Threshold','RecoveryCheck','OAuthRejected','OAuthBilled','OAuthRegionRestricted')][string]$Scenario = 'Reply')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $runnerRoot = Split-Path -Parent $PSScriptRoot
@@ -39,6 +39,7 @@ function Start-FixtureRunner([bool]$Interactive, [string]$Instance = '') {
     $info.Environment['TERRA_QUOTA_FIXTURE_WORKER'] = Join-Path $PSScriptRoot 'mock-opencode.ps1'
     $info.Environment['TERRA_QUOTA_FIXTURE_MARKER'] = Join-Path $root 'wait-once'
     $info.Environment['TERRA_MOCK_SOURCE_DB'] = Join-Path $root 'source.db'
+    if ($Scenario -eq 'RecoveryCheck') { $info.Environment['TERRA_QUOTA_FIXTURE_DIRTY'] = '1' }
     if ($Scenario -eq 'OAuthRejected') { $info.Environment['TERRA_MOCK_OAUTH_SWITCH_NOOP'] = '1' }
     if ($Scenario -eq 'OAuthBilled') { $info.Environment['TERRA_MOCK_OAUTH_BILLED'] = '1' }
     if ($Scenario -eq 'OAuthRegionRestricted') { $info.Environment['TERRA_QUOTA_FIXTURE_REGION_RESTRICTED'] = '1' }
@@ -70,6 +71,9 @@ if ($Rest -contains 'run' -and $Rest -notcontains '--help' -and $env:TERRA_QUOTA
 }
 if ($Rest -contains 'run' -and $Rest -notcontains '--help' -and -not [IO.File]::Exists($marker)) {
     [IO.File]::WriteAllText($marker,'waiting for quota deadline')
+    if ($env:TERRA_QUOTA_FIXTURE_DIRTY -eq '1') {
+        [IO.File]::WriteAllText((Join-Path $PWD 'interrupted.txt'), 'unfinished work ' + [Environment]::NewLine)
+    }
     '{"type":"text","part":{"text":"TERRA_SELECTED_TASK: NTD-0001"}}'
     Start-Sleep -Seconds 25
     exit 4
@@ -196,6 +200,17 @@ exit $LASTEXITCODE
             $quota.observedAt = [DateTimeOffset]::UtcNow.ToString('o')
             Save-FixtureConfig
         }
+    }
+    if ($Scenario -eq 'RecoveryCheck') {
+        $expected = 'provider-quota-refresh-required,provider-quota-refreshed,iteration-started,iteration-finished,provider-quota-refresh-required,provider-quota-refreshed,runner-failed'
+        $actual = @($events | Where-Object type -in ($expected -split ',') | ForEach-Object type) -join ','
+        if (!$child.WaitForExit(5000) -or $child.ExitCode -eq 0 -or $actual -cne $expected -or
+            $events[$events.Count - 1].reason -ne 'project-git-recovery-check-failed' -or
+            (Run-Git @('-C',$repo,'diff','--cached','--name-only')) -cne 'interrupted.txt') {
+            throw "Expected a quota prompt before the Git recovery check stopped the run. Events: $actual"
+        }
+        Write-Host 'PASS: Autopilot requests a fresh quota before Git recovery and reports its blocker while preserving the staged work.'
+        return
     }
     if (!$child.WaitForExit(5000) -or $child.ExitCode -ne 0) {
         $stderr = if ($child.HasExited) { $err.GetAwaiter().GetResult() } else { 'runner did not exit' }

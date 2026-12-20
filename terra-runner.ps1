@@ -55,6 +55,9 @@ class TerraOAuthVerificationFailed : System.Exception {
 class TerraProviderRegionRestricted : System.Exception {
     TerraProviderRegionRestricted() : base('The provider denied access from the current region (HTTP 403).') {}
 }
+class TerraGitRecoveryCheckFailed : System.Exception {
+    TerraGitRecoveryCheckFailed([System.Exception]$Cause) : base('The interrupted-work checkpoint failed git diff --cached --check.', $Cause) {}
+}
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7+ is required. Run with pwsh.' }
@@ -458,7 +461,8 @@ function Recover-TerraInterruptedWork([string]$Directory, [string]$Branch, [stri
     finally { Pop-Location }
     if ($stagedExit -eq 0) { throw 'Interrupted Terra recovery found no staged work after a dirty Git status; resolve the working tree manually.' }
     if ($stagedExit -ne 1) { throw 'Interrupted Terra recovery could not inspect the staged checkpoint.' }
-    Invoke-Cli 'git' @('-C',$Directory,'diff','--cached','--check') $Directory | Out-Null
+    try { Invoke-Cli 'git' @('-C',$Directory,'diff','--cached','--check') $Directory | Out-Null }
+    catch { throw [TerraGitRecoveryCheckFailed]::new($_.Exception) }
     Invoke-Cli 'git' @('-C',$Directory,'commit','-m',"chore(terra): recover interrupted run $runId") $Directory | Out-Null
     $push = Wait-ForGitRemotePublish $Directory $Branch $Attempts $DelaySeconds $StopPath $AbortPath
     if (-not $push.Success) {
@@ -2301,6 +2305,8 @@ try {
         }
         if ($Continuous -and $termination -eq 'provider-quota-refresh-required') {
             if ($doneAfter -eq $doneBefore) { $i-- }
+            # Ask before the next cycle attempts to recover interrupted work.
+            if ($i -lt $maxCycles -and $null -eq (Wait-ForQuotaRefresh $usageError)) { break }
             continue
         }
         if ($transientNetworkFailure) {
@@ -2351,6 +2357,7 @@ catch {
     if ($_.Exception -is [TerraQuotaRefreshRequired]) { $failureReason = 'provider-quota-refresh-required' }
     elseif ($_.Exception -is [TerraOAuthVerificationFailed]) { $failureReason = 'provider-oauth-verification-failed' }
     elseif ($_.Exception -is [TerraProviderRegionRestricted]) { $failureReason = 'provider-region-restricted' }
+    elseif ($_.Exception -is [TerraGitRecoveryCheckFailed]) { $failureReason = 'project-git-recovery-check-failed' }
     elseif ($_.Exception.Message -match 'not a git repository') { $failureReason = 'project-git-repository-required' }
     Write-UiEvent 'runner-failed' @{ reason=$failureReason }
     Write-Error ("Terra Runner internal error: " + $_.Exception.Message)

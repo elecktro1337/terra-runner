@@ -95,7 +95,7 @@ function showRunSummary(summary, settings, project) {
   console.log(`  ${chalk.gray('Logs')}        ${path.join(projectDataRoot(settings, project, configPath), 'logs')}`);
   console.log(rule);
 }
-function showRunOverview(runs, settings, project) {
+function showRunOverview(runs, settings, project, result) {
   const summary = runs.at(-1) || {};
   const completed = [...new Set(runs.flatMap(run => Array.isArray(run?.completedTaskIds) ? run.completedTaskIds : []))];
   const taskCount = runs.reduce((total, run) => total + Math.max(0, Number(run?.doneAfter || 0) - Number(run?.doneBefore || 0)), 0);
@@ -106,7 +106,8 @@ function showRunOverview(runs, settings, project) {
   const checks = runs.reduce((total, run) => total + Number(run?.verificationCommandsObserved || 0), 0);
   const checkErrors = runs.reduce((total, run) => total + Number(run?.verificationCommandErrors || 0), 0);
   const toolErrors = runs.reduce((total, run) => total + Number(run?.toolErrors || 0), 0);
-  const success = runs.every(run => Number(run?.exitCode ?? -1) === 0 && !run?.stoppedReason);
+  const success = result.code === 0 && runs.every(run => Number(run?.exitCode ?? -1) === 0 && !run?.stoppedReason);
+  const stopReason = result.failureReason === 'project-git-recovery-check-failed' ? result.failureReason : summary.stoppedReason || result.failureReason;
   console.log(`\n${success ? chalk.green.bold('DEVELOPMENT RUN COMPLETE') : chalk.yellow.bold('DEVELOPMENT RUN FINISHED WITH WARNINGS')}`);
   console.log(rule);
   console.log(`  ${chalk.gray('Iterations')} ${runs.length} completed`);
@@ -117,7 +118,7 @@ function showRunOverview(runs, settings, project) {
   console.log(`  ${chalk.gray('Verification')} ${checks} command(s) observed${checkErrors ? chalk.yellow(` | ${checkErrors} reported error(s)`) : ''}`);
   if (summary.quotaEstimatedSpendUSD != null) console.log(`  ${chalk.gray('Estimate')}    provider snapshot ${summary.quotaReportedRemaining} ${summary.quotaUnit} | local OpenCode spend $${Number(summary.quotaEstimatedSpendUSD).toFixed(4)} | estimated ${summary.quotaRemaining} ${summary.quotaUnit}`);
   if (toolErrors) console.log(`  ${chalk.yellow('Attention')}   ${toolErrors} tool error(s); inspect the iteration log before relying on the result.`);
-  if (summary.stoppedReason) console.log(`  ${chalk.yellow('Stop reason')} ${formatRunStopReason(summary.stoppedReason)}`);
+  if (stopReason) console.log(`  ${chalk.yellow('Stop reason')} ${formatRunStopReason(stopReason)}`);
   console.log(`  ${chalk.gray('Logs')}        ${path.join(projectDataRoot(settings, project, configPath), 'logs')}`);
   console.log(rule);
 }
@@ -131,9 +132,12 @@ function activityFromEvent(event) {
   if (/(read|list|glob|search|grep)/.test(tool)) return 'Inspecting project files';
   return 'Using OpenCode tools';
 }
-function showRunnerFailure(output) {
+function showRunnerFailure(output, failureReason) {
   const text = String(output || ''); let title = 'DEVELOPMENT DID NOT START'; let reason = 'Terra Runner could not start the development run.'; let action = 'Open the project logs or run Project preflight, then try again.'; let detail = '';
-  if (/working tree has uncommitted\/untracked changes/i.test(text)) {
+  if (failureReason === 'project-git-recovery-check-failed') {
+    reason = 'Git rejected the interrupted-work checkpoint.';
+    action = 'Run git diff --cached --check in the project and review the reported changes.';
+  } else if (/working tree has uncommitted\/untracked changes/i.test(text)) {
     reason = 'The project has uncommitted or untracked files.';
     action = 'Review the changes, then commit, stash, or remove them before starting automated development.';
   } else if (/local and remote branch heads differ/i.test(text)) {
@@ -175,6 +179,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   let quotaPrompt = null;
   let quotaPromptController = null;
   let runnerClosed = false;
+  let failureReason = '';
   let roadmapBlockers = [];
   let quotaNotice = '';
   const providerNotices = [];
@@ -308,6 +313,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
               if (event.type === 'provider-quota-below-reserve') {
                 providerNotices.push(chalk.yellow(`Autopilot stopped: ${event.reason}`));
               }
+              if (event.type === 'runner-failed') failureReason = String(event.reason || '');
               if (event.type === 'autopilot-queue') { roadmapBlockers = Array.isArray(event.blocked) ? event.blocked : []; }
               if (event.type === 'roadmap-package-applied') { checkpoint = `Roadmap package applied: ${event.packageId}`; }
               if (event.type === 'roadmap-package-rejected') providerNotices.push(chalk.yellow(`Roadmap package ${event.file} rejected. ${event.reason}`));
@@ -340,15 +346,15 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
       child.once('close', async code => {
         runnerClosed = true; quotaPromptController?.abort();
         await quotaPrompt;
-        resolve({ code, stdout, stderr });
+        resolve({ code, stdout, stderr, failureReason });
       });
     });
     if (update) clearInterval(update); if (headerUpdate) clearInterval(headerUpdate); clearInterval(liveUpdate); cleanupControls(); if (liveAttached) process.stdout.off('resize', onResize); liveHeader.clear(); status.clear(); footer.clear(); if (liveAttached) process.stdout.write('\x1b[?25h'); clear();
     const summaries = (await iterationSummariesSince(settings, project, configPath, started)).filter(summary => summary.id !== previousSummaryId);
     if (result.code === 0) console.log(chalk.green(`✓ Development run finished · ${formatDuration(elapsedSecondsSince(started))}`));
     else if (!summaries.length) console.log(chalk.red('x Development run could not start.'));
-    if (summaries.length) showRunOverview(summaries, settings, project);
-    else if (result.code !== 0) showRunnerFailure(result.stderr || result.stdout);
+    if (summaries.length) showRunOverview(summaries, settings, project, result);
+    else if (result.code !== 0) showRunnerFailure(result.stderr || result.stdout, result.failureReason);
     for (const message of providerNotices) console.log(`  ${message}`);
     return result.code === 0;
   } catch (error) {
