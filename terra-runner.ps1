@@ -904,7 +904,11 @@ function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Director
     $observedAt = $observed.ToString('o')
     $maxAge = Require-PositiveNumber (Read-Member $quota 'maxAgeMinutes') 'quota.maxAgeMinutes'
     $age = ([DateTimeOffset]::UtcNow - $observed.ToUniversalTime()).TotalMinutes
-    if ($age -lt -2 -or $age -gt $maxAge) { throw [TerraQuotaRefreshRequired]::new("Provider snapshot is stale ($([Math]::Round($age,1)) minutes). Enter a fresh observation before development.") }
+    $unit = [string](Read-Member $quota 'unit')
+    $threshold = Read-Member $quota 'skipRefreshAbovePercent'
+    $skipAgeCheck = $unit -eq 'percent' -and ($threshold -is [long] -or $threshold -is [double] -or $threshold -is [int]) -and
+        $threshold -ge 0 -and $threshold -le 100 -and $remaining -gt $threshold -and $remaining -le 100
+    if ($age -lt -2 -or ($age -gt $maxAge -and -not $skipAgeCheck)) { throw [TerraQuotaRefreshRequired]::new("Provider snapshot is stale ($([Math]::Round($age,1)) minutes). Enter a fresh observation before development.") }
     $allTime = New-ZeroUsage 'all'; $reportedRemaining = $remaining; $estimatedSpend = $null
     if ([bool](Read-Member $quota 'trackOpenCodeCosts')) {
         $baseline = Require-NonNegativeNumber (Read-Member $quota 'costBaselineAllTimeUsd') 'quota.costBaselineAllTimeUsd'
@@ -913,7 +917,7 @@ function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Director
         $estimatedSpend = [Math]::Max(0.0, [double]$allTime.CostUSD - $baseline)
         $remaining = [Math]::Max(0.0, $remaining - $estimatedSpend)
     }
-    return [pscustomobject]@{ Kind='quota'; Mode='quota'; Daily=(New-ZeroUsage 'day'); AllTime=$allTime; BalanceUSD=$null; BalanceSource=''; BalanceObservedAt=''; QuotaRemaining=$remaining; QuotaReportedRemaining=$reportedRemaining; QuotaEstimatedSpendUSD=$estimatedSpend; QuotaReserve=$reserve; QuotaUnit=[string](Read-Member $quota 'unit'); QuotaObservedAt=$observedAt }
+    return [pscustomobject]@{ Kind='quota'; Mode='quota'; Daily=(New-ZeroUsage 'day'); AllTime=$allTime; BalanceUSD=$null; BalanceSource=''; BalanceObservedAt=''; QuotaRemaining=$remaining; QuotaReportedRemaining=$reportedRemaining; QuotaEstimatedSpendUSD=$estimatedSpend; QuotaReserve=$reserve; QuotaUnit=$unit; QuotaObservedAt=$observedAt }
 }
 function Wait-ForQuotaRefresh([string]$Reason) {
     if (-not ($PromptForQuotaRefresh -and $Continuous -and $UiEvents -and $ProfileId -and -not $InstanceId)) {
@@ -942,6 +946,7 @@ function Wait-ForQuotaRefresh([string]$Reason) {
                     $candidate = [ordered]@{
                         configured=$true; unit=$unit; remaining=$remaining; reserve=$previous.reserve
                         observedAt=$observed.ToString('o'); maxAgeMinutes=$previous.maxAgeMinutes
+                        skipRefreshAbovePercent=(Read-Member $previous 'skipRefreshAbovePercent')
                         trackOpenCodeCosts=$previous.trackOpenCodeCosts
                         costBaselineAllTimeUsd=$previous.costBaselineAllTimeUsd
                         costBaselineObservedAt=$previous.costBaselineObservedAt
@@ -1341,7 +1346,19 @@ if ($InstanceId -or $ProfileId) {
     $policy = [string](Read-Member $profile 'policy')
     $usageKind = if ($policy -eq 'local') { 'local' } elseif ([string](Read-Member (Read-Member $profile 'limitPolicy') 'mode') -eq 'unlimited') { 'unlimited' } elseif ($policy -eq 'oauth-managed') { 'quota' } else { 'balance' }
     $instanceAuthMethod = if ($policy -eq 'oauth-managed') { 'oauth' } elseif ($policy -eq 'local') { 'local' } else { 'key' }
-    $quota = if ($policy -eq 'local') { $null } else { $usage = Read-Member $profile 'usageSource'; [ordered]@{ configured=($null -ne (Read-Member $usage 'remaining')); unit=[string](Read-Member $usage 'unit'); remaining=(Read-Member $usage 'remaining'); reserve=(Read-Member $usage 'reserve'); maxAgeMinutes=(Read-Member $usage 'maxAgeMinutes'); observedAt=[string](Read-Member $usage 'observedAt'); trackOpenCodeCosts=[bool](Read-Member (Read-Member $usage 'costTracking') 'enabled'); costBaselineAllTimeUsd=(Read-Member (Read-Member $usage 'costTracking') 'baselineAllTimeCostUsd'); costBaselineObservedAt=[string](Read-Member (Read-Member $usage 'costTracking') 'baselineObservedAt') } }
+    $quota = if ($policy -ne 'local') {
+        $usage = Read-Member $profile 'usageSource'
+        $costTracking = Read-Member $usage 'costTracking'
+        [ordered]@{
+            configured=($null -ne (Read-Member $usage 'remaining'))
+            unit=[string](Read-Member $usage 'unit'); remaining=(Read-Member $usage 'remaining'); reserve=(Read-Member $usage 'reserve')
+            maxAgeMinutes=(Read-Member $usage 'maxAgeMinutes'); observedAt=(Read-Member $usage 'observedAt')
+            skipRefreshAbovePercent=(Read-Member $usage 'skipRefreshAbovePercent')
+            trackOpenCodeCosts=[bool](Read-Member $costTracking 'enabled')
+            costBaselineAllTimeUsd=(Read-Member $costTracking 'baselineAllTimeCostUsd')
+            costBaselineObservedAt=[string](Read-Member $costTracking 'baselineObservedAt')
+        }
+    }
     $cfg.openCode.accounts = @([ordered]@{ id='instance'; provider=[string](Read-Member $profile 'provider'); credentialId=[string](Read-Member $profile 'credentialId'); label=[string](Read-Member $profile 'credentialLabel'); authMethod=$instanceAuthMethod; usageKind=$usageKind; quota=$quota })
     if ($policy -eq 'api' -and $null -ne (Read-Member $profile 'limits')) { $cfg.budget = Read-Member $profile 'limits' }
     $route = Read-Member $instance 'proxyRoute'

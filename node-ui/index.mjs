@@ -9,7 +9,7 @@ import inquirer from 'inquirer';
 import chalk from 'chalk';
 import figlet from 'figlet';
 import ora from 'ora';
-import { defaultApiLimits, isLocalModel, migrateProfiles, profileFrom } from './lib/profiles.mjs';
+import { defaultApiLimits, isLocalModel, migrateProfiles, modelProvider, modelsForProfile, percentRefreshThreshold, profileFrom, snapshotFreshness, splitModelVariant } from './lib/profiles.mjs';
 import { DEFAULT_PROJECT_INSTRUCTIONS, normalizeProjects, validateProjectId, validateProjectInstructionsPath, validateProjectIntegrationHarnessPath } from './lib/projects.mjs';
 import { dailyReports, latestIterationSummary, iterationSummariesSince, projectDataRoot } from './lib/reports.mjs';
 import { DIRECT_ROUTE_ID, PROXY_PROTOCOLS, activeProxyRoute, normalizeProxy, redactedRoute, validateProxyRoute } from './lib/proxy.mjs';
@@ -341,11 +341,14 @@ function authStore(settings, id) { return (settings.openCode?.stores || []).find
 async function readOpenCodeAccounts(executable, env = null, standalone = false) {
   return readOpenCodeAuthAccounts({ executable: await resolveCommand(executable), cwd: root, env, standalone });
 }
+async function readOpenCodeModels(executable, env) {
+  return parseModels(await execute(executable, ['models'], root, false, env));
+}
 async function refreshOpenCode(settings, storeId = 'legacy-shared') {
   const spinner = ora('Reading OpenCode accounts and models…').start();
   try {
     const executable = settings.openCodeCommand || 'opencode'; const env = storeEnvironment(storeId); const accounts = await readOpenCodeAccounts(executable, env);
-    const models = parseModels(await execute(executable, ['models'], root, false, env)); if (storeId === 'legacy-shared') settings.openCode.accounts = [...accounts, ...settings.openCode.accounts.filter(account => account.authMethod === 'local')];
+    const models = await readOpenCodeModels(executable, env); if (storeId === 'legacy-shared') settings.openCode.accounts = [...accounts, ...settings.openCode.accounts.filter(account => account.authMethod === 'local')];
     spinner.succeed(`OpenCode refreshed: ${accounts.length} account(s), ${models.length} model(s).`); return { accounts, models };
   } catch (error) { spinner.fail('OpenCode refresh failed.'); throw error; }
 }
@@ -361,14 +364,9 @@ function limitSummary(profile) {
 function usageSourceSummary(profile) {
   const source = profile?.usageSource || {}; if (source.kind !== 'snapshot') return 'Not applicable';
   const unit = source.unit === 'usd' ? 'USD' : 'percent'; const value = source.remaining == null ? 'not set' : `${source.remaining} ${unit}`;
-  return `Snapshot: ${value}; reserve ${source.reserve ?? 0} ${unit}; refresh within ${source.maxAgeMinutes ?? 120} min`;
-}
-function snapshotFreshness(profile) {
-  if (!profile || profile.policy === 'local' || profile.limitPolicy?.mode === 'unlimited') return { ok: true, detail: 'not required' };
-  const snapshot = profile.usageSource || {}; if (snapshot.remaining == null || !snapshot.observedAt) return { ok: false, detail: 'snapshot is not configured' };
-  const observed = Date.parse(snapshot.observedAt); const maxAge = Number(snapshot.maxAgeMinutes || 120); const age = (Date.now() - observed) / 60000;
-  if (!Number.isFinite(observed) || age < -2 || age > maxAge) return { ok: false, detail: `snapshot is stale (${Math.max(0, age).toFixed(1)} min; refresh interval ${maxAge} min)` };
-  return { ok: true, detail: `fresh (${age.toFixed(1)} min old)` };
+  const threshold = percentRefreshThreshold(source);
+  const exception = threshold === null ? '' : `; skip refresh above ${threshold}%`;
+  return `Snapshot: ${value}; reserve ${source.reserve ?? 0} ${unit}; refresh within ${source.maxAgeMinutes ?? 120} min${exception}`;
 }
 function profileKindLabel(profile) {
   if (profile.policy === 'local') return chalk.green('[LOCAL]');
@@ -419,11 +417,31 @@ async function configureSnapshot(settings, profile) {
   if (unit === 'percent' && remaining > 100) { console.log(chalk.yellow('Percent cannot exceed 100.')); return pause(); }
   const maxAgeMinutes = numberValue(await input({ message: 'Snapshot refresh interval (minutes)', default: String(current.maxAgeMinutes ?? 120) }), Number(current.maxAgeMinutes ?? 120));
   if (maxAgeMinutes < 1) { console.log(chalk.yellow('Refresh interval must be at least one minute.')); return pause(); }
-  profile.usageSource = { kind: 'snapshot', unit, remaining, reserve: current.reserve ?? 0, maxAgeMinutes, observedAt: new Date().toISOString(), costTracking: { enabled: false, baselineAllTimeCostUsd: null, baselineObservedAt: '' } };
+  profile.usageSource = { kind: 'snapshot', unit, remaining, reserve: current.reserve ?? 0, maxAgeMinutes, skipRefreshAbovePercent: unit === 'percent' ? percentRefreshThreshold(current) : null, observedAt: new Date().toISOString(), costTracking: { enabled: false, baselineAllTimeCostUsd: null, baselineObservedAt: '' } };
   await save(settings);
   const persisted = JSON.parse(await fs.readFile(configPath, 'utf8')); const saved = persisted.openCode?.profiles?.find(item => item.id === profile.id)?.usageSource;
   if (!saved || Number(saved.remaining) !== remaining || saved.unit !== unit) throw new Error('Snapshot save verification failed. Reopen the profile before starting development.');
   console.log(chalk.green('Provider snapshot saved.')); if (current.costTracking?.enabled) console.log(chalk.gray('The local OpenCode cost estimate was reset; enable it again to establish a new baseline.')); return pause();
+}
+async function configurePercentRefresh(settings, profile) {
+  const source = profile.usageSource;
+  const mode = await pick('Percentage snapshot refresh', [
+    { name: 'Skip age-based refresh above a percentage', value: 'threshold' },
+    { name: 'Always apply the refresh interval', value: 'interval' }
+  ]);
+  if (!mode) return;
+  let threshold = null;
+  if (mode === 'threshold') {
+    const readPercent = value => String(value).trim() ? numberValue(value, NaN) : NaN;
+    const raw = await input({
+      message: 'Skip refresh when reported percent is above',
+      default: String(percentRefreshThreshold(source) ?? 50),
+      validate: value => (readPercent(value) <= 100) || 'Enter a number from 0 to 100.'
+    });
+    threshold = readPercent(raw);
+  }
+  source.skipRefreshAbovePercent = threshold;
+  await save(settings);
 }
 function openCodeCostFromStats(value) {
   if (!value || typeof value !== 'object') return null;
@@ -474,7 +492,7 @@ async function refreshSnapshotBeforeRun(settings, profile, reason, signal) {
     await pause();
     return false;
   }
-  profile.usageSource = { kind: 'snapshot', unit, remaining, reserve: current.reserve ?? 0, maxAgeMinutes: Number(current.maxAgeMinutes ?? 120), observedAt: new Date().toISOString(), costTracking: { enabled: false, baselineAllTimeCostUsd: null, baselineObservedAt: '' } };
+  profile.usageSource = { kind: 'snapshot', unit, remaining, reserve: current.reserve ?? 0, maxAgeMinutes: Number(current.maxAgeMinutes ?? 120), skipRefreshAbovePercent: unit === 'percent' ? percentRefreshThreshold(current) : null, observedAt: new Date().toISOString(), costTracking: { enabled: false, baselineAllTimeCostUsd: null, baselineObservedAt: '' } };
   try {
     await save(settings);
     const persisted = JSON.parse(await fs.readFile(configPath, 'utf8'));
@@ -546,16 +564,41 @@ async function configureType(settings, profile) {
   }
   if (profile.policy === 'api' && !profile.limits) profile.limits = defaultApiLimits(); await save(settings);
 }
+async function chooseModel(models) {
+  if (!models.length) { console.log(chalk.yellow('No compatible models are available.')); await pause(); return null; }
+  const filter = (await input({ message: 'Filter models (leave blank to browse)', default: '' })).trim().toLowerCase();
+  const matches = models.filter(model => model.toLowerCase().includes(filter));
+  return pick('Choose model', matches.slice(0, 120).map(value => ({ name: `${value}${isLocalModel(value) ? chalk.green('  local') : ''}`, value })));
+}
+async function configureModel(settings, profile) {
+  const spinner = ora('Reading OpenCode models…').start();
+  let models;
+  try {
+    models = await readOpenCodeModels(settings.openCodeCommand || 'opencode', storeEnvironment(profile.authStoreId));
+    spinner.succeed('OpenCode models loaded.');
+  } catch (error) {
+    spinner.fail('OpenCode model refresh failed.');
+    console.log(chalk.red(error.message));
+    return pause();
+  }
+  const selected = await chooseModel(modelsForProfile(models, profile));
+  if (!selected) return;
+  const { model } = splitModelVariant(selected);
+  profile.model = model;
+  profile.provider = modelProvider(model);
+  await save(settings);
+}
 async function profileScreen(settings, profile) {
   while (true) {
     header(settings); console.log(chalk.bold('PROFILE DETAILS')); console.log(`  Model      ${chalk.cyan(profile.model)}`); console.log(`  Account    ${profile.credentialLabel || 'Not selected'}`); console.log(`  Storage    ${authStore(settings, profile.authStoreId)?.name || profile.authStoreId || 'not applicable'}`); console.log(`  Type       ${profile.policy}`); console.log(`  Reasoning  ${profile.reasoningVariant || 'provider default'}`); console.log(`  Limits     ${limitSummary(profile)} ${chalk.gray('(main-window runs only)')}`); console.log(`  Data       ${usageSourceSummary(profile)}\n`);
     const canDelete = settings.openCode.profiles.length > 1;
-    const actions = [{ name: 'Configure account type', value: 'type' }, { name: 'Configure reasoning', value: 'reasoning' }];
+    const actions = [{ name: 'Change model', value: 'model' }, { name: 'Configure account type', value: 'type' }, { name: 'Configure reasoning', value: 'reasoning' }];
     if (profile.policy !== 'local') actions.push({ name: 'Configure provider snapshot', value: 'snapshot' }, { name: 'Configure limits', value: 'policy' });
+    if (profile.policy !== 'local' && profile.usageSource?.unit === 'percent') actions.push({ name: 'Configure percentage snapshot refresh', value: 'percent-refresh' });
     if (profile.policy === 'api' && profile.usageSource?.unit === 'usd') actions.push({ name: 'Configure local OpenCode cost estimate', value: 'cost-estimate' });
     if (canDelete) actions.push({ name: chalk.red('Remove this profile'), value: 'remove' });
     const action = await pick('Profile actions', actions);
-    if (!action) return; if (action === 'type') await configureType(settings, profile); if (action === 'reasoning') await configureReasoning(settings, profile); if (action === 'snapshot') await configureSnapshot(settings, profile); if (action === 'policy') await configureLimitPolicy(settings, profile); if (action === 'cost-estimate') await configureOpenCodeCostEstimate(settings, profile);
+    if (!action) return; if (action === 'model') await configureModel(settings, profile); if (action === 'type') await configureType(settings, profile); if (action === 'reasoning') await configureReasoning(settings, profile); if (action === 'snapshot') await configureSnapshot(settings, profile); if (action === 'policy') await configureLimitPolicy(settings, profile); if (action === 'percent-refresh') await configurePercentRefresh(settings, profile); if (action === 'cost-estimate') await configureOpenCodeCostEstimate(settings, profile);
     if (action === 'remove' && await yesNo(`Remove profile '${profile.model}'? This does not disconnect or delete the OpenCode account.`)) {
       settings.openCode.profiles = settings.openCode.profiles.filter(item => item.id !== profile.id);
       await save(settings); console.log(chalk.green('Profile removed.')); await pause(); return;
@@ -565,7 +608,7 @@ async function profileScreen(settings, profile) {
 async function createProfile(settings) {
   const storeId = await pickAuthStore(settings); if (!storeId) return;
   let inventory; try { inventory = await refreshOpenCode(settings, storeId); } catch (error) { console.log(chalk.red(error.message)); return pause(); }
-  const filter = (await input({ message: 'Filter models (leave blank to browse)', default: '' })).toLowerCase(); const models = inventory.models.filter(model => !filter || model.toLowerCase().includes(filter)); const model = await pick('Choose model', models.slice(0, 120).map(value => ({ name: `${value}${isLocalModel(value) ? chalk.green('  local') : ''}`, value }))); if (!model) return;
+  const model = await chooseModel(inventory.models); if (!model) return;
   let account = null; if (!isLocalModel(model)) { const provider = model.split('/')[0].toLowerCase(); const accounts = inventory.accounts.filter(item => item.provider.toLowerCase() === provider); if (!accounts.length) { console.log(chalk.yellow(`No saved ${provider} credential is available.`)); return pause(); } const id = await pick('Choose account', accounts.map(item => ({ name: `${item.label}  ${chalk.gray(`[${item.authMethod || 'unknown'}]`)}`, value: item.id }))); if (!id) return; account = accounts.find(item => item.id === id); }
   const profile = profileFrom(model, account); profile.authStoreId = profile.policy === 'local' ? '' : storeId; if (profile.policy === 'api') profile.limits = defaultApiLimits(); settings.openCode.profiles.push(profile); await save(settings); await profileScreen(settings, profile);
 }

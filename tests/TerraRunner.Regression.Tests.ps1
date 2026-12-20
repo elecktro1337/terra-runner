@@ -182,6 +182,37 @@ Describe 'Terra Runner safe command dispatch' {
         & $runner -Project safe-project -Config $script:config -Status -ProfileId local-profile
         (Test-Path -LiteralPath $script:calls) | Should Be $false
     }
+    It 'exempts stale percentages above the configured refresh threshold while enforcing the reserve' {
+        $settings = Get-Content -LiteralPath $script:config -Raw | ConvertFrom-Json -AsHashtable
+        $settings.schemaVersion = 12
+        $observedAt = [DateTimeOffset]::UtcNow.AddHours(-3).ToString('o')
+        $quota = [ordered]@{ kind='snapshot'; unit='percent'; remaining=51; reserve=55; maxAgeMinutes=120; observedAt=$observedAt; skipRefreshAbovePercent=50 }
+        $settings['openCode'] = [ordered]@{ profiles=@([ordered]@{
+            id='oauth-profile'; model='openai/mock'; provider='openai'; credentialId='mock-oauth'; policy='oauth-managed'
+            limitPolicy=[ordered]@{ mode='critical' }; usageSource=$quota
+        }) }
+        $settings | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $script:config -Encoding utf8
+        (& $runner -Project safe-project -Config $script:config -Status -ProfileId oauth-profile 6>&1 | Out-String) | Should Match 'provider snapshot threshold reached'
+
+        $cases = @(
+            @{ remaining=50; unit='percent'; threshold=50; observedAt=$observedAt },
+            @{ remaining=51; unit='percent'; threshold=$null; observedAt=$observedAt },
+            @{ remaining=51; unit='usd'; threshold=50; observedAt=$observedAt },
+            @{ remaining=51; unit='percent'; threshold=50; observedAt=[DateTimeOffset]::UtcNow.AddMinutes(10).ToString('o') }
+        )
+        foreach ($case in $cases) {
+            $quota.remaining = $case.remaining
+            $quota.unit = $case.unit
+            $quota.skipRefreshAbovePercent = $case.threshold
+            $quota.observedAt = $case.observedAt
+            $settings | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $script:config -Encoding utf8
+            $message = ''
+            try { & $runner -Project safe-project -Config $script:config -Status -ProfileId oauth-profile }
+            catch { $message = $_.Exception.Message }
+            $message | Should Match 'Provider snapshot is stale'
+        }
+        (Test-Path -LiteralPath $script:calls) | Should Be $false
+    }
     It 'validates a main-window project auth store before any OpenCode command' {
         $settings = Get-Content -LiteralPath $script:config -Raw | ConvertFrom-Json -AsHashtable
         $settings.schemaVersion = 10; $settings.Remove('model'); $settings.Remove('budget')
@@ -263,8 +294,9 @@ Describe 'Terra Runner safe command dispatch' {
     It 'accepts dot and comma decimal balance input without binding it as an iteration limit' {
         $module = Join-Path $here 'terra-core.psm1'
         Import-Module $module -Force
-        (ConvertTo-TerraMoney '96.11') | Should Be ([decimal]96.11)
-        (ConvertTo-TerraMoney '96,11') | Should Be ([decimal]96.11)
+        $expected = [decimal]::Parse('96.11', [Globalization.CultureInfo]::InvariantCulture)
+        (ConvertTo-TerraMoney '96.11') | Should Be $expected
+        (ConvertTo-TerraMoney '96,11') | Should Be $expected
         foreach ($invalid in @('1,000.00','-1','NaN')) {
             $threw = $false
             try { $null = ConvertTo-TerraMoney $invalid } catch { $threw = $true }

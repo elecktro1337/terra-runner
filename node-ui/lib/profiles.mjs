@@ -18,6 +18,42 @@ export function isLocalModel(model = '') {
   return LOCAL_PROVIDERS.has(modelProvider(model));
 }
 
+export function modelsForProfile(models, profile) {
+  return models.filter(value => {
+    const { model } = splitModelVariant(value);
+    if (model === profile.model) return false;
+    return profile.policy === 'local'
+      ? isLocalModel(model) || modelProvider(model) === modelProvider(profile.model)
+      : modelProvider(model) === modelProvider(profile.model);
+  });
+}
+
+export function percentRefreshThreshold(snapshot) {
+  const threshold = snapshot?.skipRefreshAbovePercent;
+  return snapshot?.unit === 'percent' && Number.isFinite(threshold) && threshold >= 0 && threshold <= 100
+    ? threshold
+    : null;
+}
+
+export function snapshotFreshness(profile, now = Date.now()) {
+  if (!profile || profile.policy === 'local' || profile.limitPolicy?.mode === 'unlimited') return { ok: true, detail: 'not required' };
+  const snapshot = profile.usageSource || {};
+  if (snapshot.remaining == null || !snapshot.observedAt) return { ok: false, detail: 'snapshot is not configured' };
+  const observed = Date.parse(snapshot.observedAt);
+  const maxAge = Number(snapshot.maxAgeMinutes || 120);
+  const age = (now - observed) / 60000;
+  if (!Number.isFinite(observed) || age < -2) return { ok: false, detail: 'snapshot has an invalid observation time' };
+  if (age > maxAge) {
+    const threshold = percentRefreshThreshold(snapshot);
+    const remaining = Number(snapshot.remaining);
+    if (threshold !== null && remaining > threshold && remaining <= 100) {
+      return { ok: true, detail: `reported ${remaining}% is above the ${threshold}% refresh threshold` };
+    }
+    return { ok: false, detail: `snapshot is stale (${age.toFixed(1)} min; refresh interval ${maxAge} min)` };
+  }
+  return { ok: true, detail: `fresh (${age.toFixed(1)} min old)` };
+}
+
 export function policyFor(model, account) {
   if (isLocalModel(model)) return 'local';
   return String(account?.authMethod || '').toLowerCase() === 'oauth' ? 'oauth-managed' : 'api';
@@ -56,6 +92,7 @@ export function normalizeProfile(profile) {
     usageSource: policy === 'local' ? { kind: 'none' } : {
       kind: 'snapshot', unit: String(profile?.usageSource?.unit || 'percent'), remaining: profile?.usageSource?.remaining ?? null,
       reserve: Number(profile?.usageSource?.reserve ?? 5), maxAgeMinutes: Number(profile?.usageSource?.maxAgeMinutes ?? 120), observedAt: String(profile?.usageSource?.observedAt || ''),
+      skipRefreshAbovePercent: percentRefreshThreshold(profile?.usageSource),
       costTracking: { enabled: Boolean(profile?.usageSource?.costTracking?.enabled), baselineAllTimeCostUsd: profile?.usageSource?.costTracking?.baselineAllTimeCostUsd ?? null, baselineObservedAt: String(profile?.usageSource?.costTracking?.baselineObservedAt || '') }
     },
     showThinking: Boolean(profile?.showThinking)
@@ -79,7 +116,8 @@ export function migrateProfiles(settings) {
       // Repair snapshots written by early v1.6 screens: their account update
       // succeeded, but a redraw replaced the profile object before save.
       if (profile.policy !== 'local' && profile.usageSource?.remaining == null && account?.quota?.configured) {
-        profile.usageSource = { kind: 'snapshot', unit: account.quota.unit, remaining: account.quota.remaining, reserve: account.quota.reserve, maxAgeMinutes: account.quota.maxAgeMinutes, observedAt: account.quota.observedAt };
+        profile.usageSource = { ...profile.usageSource, unit: account.quota.unit, remaining: account.quota.remaining, reserve: account.quota.reserve, maxAgeMinutes: account.quota.maxAgeMinutes, observedAt: account.quota.observedAt };
+        profile.usageSource.skipRefreshAbovePercent = percentRefreshThreshold(profile.usageSource);
       }
     }
   } else {

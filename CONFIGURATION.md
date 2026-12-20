@@ -56,11 +56,15 @@ Profiles are stored under `openCode.profiles`. A profile holds non-secret accoun
 
 The Node UI imports accounts through `opencode auth list --format json` and models through `opencode models`. It uses OpenCode's normal account switch command at run time.
 
+Use **Models and accounts → profile → Change model** to select another model for the same cloud provider, or another local model for a local profile. The profile keeps its account, limits, snapshot, and reasoning settings.
+
 ## Provider snapshots
 
 A snapshot is a user-reported provider observation. It contains a unit (`usd` or `percent`), remaining amount, observation time, and a maximum acceptable age. It is not a provider API result.
 
 For profiles using a snapshot guard, a main-window run, including dry run, fails closed when the snapshot is missing or stale. The UI asks for a fresh value immediately before that run rather than requiring manual JSON editing. Dispatcher instances do not read, write, or validate Terra budget or quota state.
+
+For percent snapshots, **Configure percentage snapshot refresh** can skip the age limit when the last reported percentage is strictly above `usageSource.skipRefreshAbovePercent`. The option is off by default and offers 50% when enabled. Exactly 50% still obeys the refresh interval with that setting. The exception requires a valid observation and leaves the quota reserve check in effect.
 
 In interactive main-window Autopilot, an expired OAuth quota pauses the run and opens a prompt for the current provider-reported percentage. If the quota expires during a worker iteration, the guard stops that worker and Terra verifies repository state before prompting. A fresh value above the configured reserve resumes the same run. Ctrl+C cancels the prompt and stops Autopilot. A value at or below the reserve ends the run with the threshold reported. Unattended CLI runs exit with an actionable error when they need a new OAuth observation.
 

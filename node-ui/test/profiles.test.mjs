@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultApiLimits, isLocalModel, migrateProfiles, policyFor, profileFrom, splitModelVariant } from '../lib/profiles.mjs';
+import { defaultApiLimits, isLocalModel, migrateProfiles, modelsForProfile, policyFor, profileFrom, snapshotFreshness, splitModelVariant } from '../lib/profiles.mjs';
 import { normalizeProjects, validateProjectId } from '../lib/projects.mjs';
 import { projectDataRoot } from '../lib/reports.mjs';
 import { DIRECT_ROUTE_ID, activeProxyRoute, noProxyValue, normalizeProxy, validateProxyRoute } from '../lib/proxy.mjs';
@@ -18,6 +18,26 @@ test('keeps a reasoning variant out of the model identifier', () => {
   const profile = profileFrom('openai/gpt-5.6-terra#medium', { authMethod: 'key' }, 'medium');
   assert.equal(profile.model, 'openai/gpt-5.6-terra');
   assert.equal(profile.reasoningVariant, 'medium');
+});
+test('offers alternate models compatible with the profile account', () => {
+  const models = ['openai/current', 'openai/current#high', 'openai/alternate', 'anthropic/claude', 'ollama/qwen', 'lmstudio/qwen'];
+  assert.deepEqual(modelsForProfile(models, profileFrom('openai/current', { authMethod: 'oauth' })), ['openai/alternate']);
+  assert.deepEqual(modelsForProfile(models, profileFrom('ollama/qwen')), ['lmstudio/qwen']);
+});
+test('accepts a stale percentage snapshot only above the configured refresh threshold', () => {
+  const profile = profileFrom('openai/gpt', { authMethod: 'oauth' });
+  const now = Date.parse('2026-12-19T13:00:00Z');
+  Object.assign(profile.usageSource, { observedAt: '2026-12-19T10:00:00Z', remaining: 50.1 });
+  assert.equal(snapshotFreshness(profile, now).ok, false);
+  profile.usageSource.skipRefreshAbovePercent = 50;
+  migrateProfiles({ openCode: { profiles: [profile] } });
+  assert.equal(snapshotFreshness(profile, now).ok, true);
+  for (const remaining of [50, 20, 101, null]) {
+    assert.equal(snapshotFreshness({ ...profile, usageSource: { ...profile.usageSource, remaining } }, now).ok, false);
+  }
+  for (const change of [{ unit: 'usd' }, { observedAt: '' }, { observedAt: 'invalid' }, { observedAt: '2026-12-19T13:10:00Z' }]) {
+    assert.equal(snapshotFreshness({ ...profile, usageSource: { ...profile.usageSource, ...change } }, now).ok, false);
+  }
 });
 test('migrates a legacy selected OAuth account without a manual quota', () => {
   const settings = { model: 'openai/gpt', openCode: { activeAccountId: 'oauth', accounts: [{ id: 'oauth', authMethod: 'oauth', credentialId: 'c', label: 'Codex' }], reasoning: {} } };
