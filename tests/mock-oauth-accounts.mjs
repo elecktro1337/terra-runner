@@ -15,25 +15,21 @@ if (!standalone && group === 'debug' && action === 'paths' && provider === 'db')
 if (!standalone || group !== 'auth') process.exit(2);
 
 const connection = new DatabaseSync(filename);
-connection.exec('CREATE TABLE IF NOT EXISTS credential (id TEXT PRIMARY KEY, integration_id TEXT, method TEXT, active INTEGER)');
-const add = connection.prepare('INSERT OR REPLACE INTO credential VALUES (?, ?, ?, ?)');
+connection.exec(`CREATE TABLE IF NOT EXISTS credential (
+  id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, connector_id TEXT, method_id TEXT,
+  active INTEGER, time_created INTEGER, time_updated INTEGER
+)`);
+const add = connection.prepare('INSERT OR REPLACE INTO credential VALUES (?, ?, ?, ?, NULL, NULL, ?, 0, 0)');
 if (filename === source && !connection.prepare('SELECT id FROM credential LIMIT 1').get()) {
-  add.run('mock-key', 'openai', 'key', 1);
-  add.run('mock-oauth-other', 'openai', 'oauth', 0);
-  add.run('mock-oauth', 'openai', 'oauth', 0);
+  add.run('mock-key', 'openai', 'Fixture API key', '{"type":"key"}', 1);
+  add.run('mock-oauth-other', 'openai', 'Other fixture OAuth', '{"type":"oauth"}', 0);
+  add.run('mock-oauth', 'openai', 'Selected fixture OAuth', '{"type":"oauth"}', 0);
 }
-const accounts = connection.prepare('SELECT * FROM credential').all();
-if (action === 'export') {
-  console.log(JSON.stringify(accounts.filter(account => account.integration_id === provider)));
-} else if (action === 'import') {
-  let input = '';
-  for await (const chunk of process.stdin) input += chunk;
-  for (const account of JSON.parse(input)) add.run(account.id, account.integration_id, account.method, account.active);
-} else if (action === 'switch') {
-  if (process.env.TERRA_MOCK_OAUTH_SWITCH_NOOP !== '1') {
-    connection.prepare('UPDATE credential SET active = (id = ?) WHERE integration_id = ?').run(credential, provider);
-  }
+if (action === 'switch') {
+  const activeId = process.env.TERRA_MOCK_OAUTH_SWITCH_NOOP === '1' ? '' : credential;
+  connection.prepare('UPDATE credential SET active = (id = ?) WHERE integration_id = ?').run(activeId, provider);
 } else if (action === 'list') {
+  const accounts = connection.prepare("SELECT id, json_extract(value, '$.type') AS method FROM credential").all();
   const connections = accounts.map(account => ({
     type: 'credential', id: account.id,
     method: process.env.TERRA_MOCK_OAUTH_WRONG_METHOD === '1' && account.id === 'mock-oauth' ? 'key' : account.method

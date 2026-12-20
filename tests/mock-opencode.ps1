@@ -13,9 +13,7 @@ if ($env:TERRA_MOCK_SOURCE_DB -and $cmd -in @('auth','debug')) {
     $authMock = Join-Path $PSScriptRoot 'mock-oauth-accounts.mjs'
     if ($cmd -eq 'debug') { & node --no-warnings $authMock @Rest; exit $LASTEXITCODE }
     if (-not $standalone) { exit 2 }
-    if ($Rest[0] -eq 'auth' -and $Rest[1] -eq 'import') {
-        [Console]::In.ReadToEnd() | & node --no-warnings $authMock '--standalone' @Rest
-    } else { & node --no-warnings $authMock '--standalone' @Rest }
+    & node --no-warnings $authMock '--standalone' @Rest
     exit $LASTEXITCODE
 }
 if ($cmd -eq 'auth') {

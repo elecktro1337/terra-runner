@@ -144,8 +144,13 @@ function showRunnerFailure(output) {
     reason = 'The local Git branch does not match the configured remote branch.';
     action = 'Review the branch and resolve the pending push or pull before starting again.';
   } else if (/OAuth verification failed|OAuth-only OpenCode database|OAuth source store|OAuth requires a resolved|billable usage during an OAuth run|provider rejected the selected OAuth login/i.test(text)) {
+    const cause = text.match(/OAuth verification failed\s*\(([a-z-]+)\)/i)?.[1];
     reason = 'The selected OpenCode OAuth login could not be verified safely.';
-    action = 'Check the account in Models and accounts. OAuth verification requires Node.js 22.13+.';
+    action = 'Use Development → Dry run to check the selected profile without launching a model.';
+    if (cause === 'sqlite-unavailable') action = 'Update Node.js to 22.13 or later with SQLite support.';
+    if (cause === 'source-login-missing') action = 'Select the saved OAuth login in Models and accounts, or reconnect it in OpenCode.';
+    if (cause === 'credential-copy-failed') reason = 'Terra could not copy the selected OAuth login into its private database.';
+    if (cause === 'extra-connection') reason = 'OpenCode reported another connection in the private OAuth environment.';
   } else if (/snapshot is stale|snapshot is not configured/i.test(text)) {
     reason = 'The provider balance or quota snapshot is missing or no longer current.';
     action = 'Start the run again and enter an updated provider snapshot when prompted.';

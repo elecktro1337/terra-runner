@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { projectAuthStorePath, projectManagedStoreId, readOpenCodeAuthAccounts, readOpenCodeCommand, streamProviderCredentials } from './project-auth-stores.mjs';
+import { projectAuthStorePath, projectManagedStoreId, readOpenCodeAuthAccounts, readOpenCodeCommand } from './project-auth-stores.mjs';
 
 function oauthEnvironment(db) {
   return {
@@ -23,20 +23,37 @@ async function openCredentialMetadata(db, readOnly) {
   let sqlite;
   try { sqlite = await import('node:sqlite'); }
   catch { throw new Error('OAuth verification requires Node.js 22.13 or later with SQLite support.'); }
-  // Open the file only after OpenCode creates it. Read only credential IDs,
-  // providers and the active flag. The secret-value column is never selected.
+  // Open the file only after OpenCode creates it.
   const filename = await fs.realpath(db);
   return new sqlite.DatabaseSync(filename, { readOnly });
 }
 
-async function isolateStagedCredential(db, provider, credentialId) {
-  const connection = await openCredentialMetadata(db, false);
+async function copySelectedOAuth(sourceDb, targetDb, provider, credentialId) {
+  const source = await fs.realpath(sourceDb);
+  const target = await fs.realpath(targetDb);
+  if (source === target) throw new Error('The OAuth runtime database must be separate from the source.');
+  const sourceUri = pathToFileURL(source);
+  sourceUri.searchParams.set('mode', 'ro');
+  const connection = await openCredentialMetadata(target, false);
   try {
-    const selected = connection.prepare('SELECT id FROM credential WHERE integration_id = ? AND id = ?').get(provider, credentialId);
-    if (!selected) throw new Error('The selected OAuth credential did not import.');
-    // This database was created for this transfer. Removing copied rows here
-    // avoids a provider logout, which can revoke the user's original OAuth.
-    connection.prepare('DELETE FROM credential WHERE integration_id IS NOT ? OR id IS NOT ?').run(provider, credentialId);
+    connection.prepare('ATTACH DATABASE ? AS oauth_source').run(sourceUri.href);
+    connection.exec('BEGIN');
+    const other = connection.prepare('SELECT 1 FROM main.credential WHERE integration_id IS NOT ? OR id IS NOT ? LIMIT 1');
+    if (other.get(provider, credentialId)) throw new Error('The private database contains an unexpected credential.');
+    // SQLite moves the one OAuth value between databases without returning it
+    // to JavaScript. No API key enters the runtime database or a staging file.
+    const copy = connection.prepare(`
+      INSERT INTO main.credential
+        (id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated)
+      SELECT id, integration_id, label, value, connector_id, method_id, 1, time_created, time_updated
+      FROM oauth_source.credential
+      WHERE integration_id = ? AND id = ? AND json_extract(value, '$.type') = 'oauth'
+      ON CONFLICT(id) DO UPDATE SET
+        label = excluded.label, value = excluded.value, connector_id = excluded.connector_id,
+        method_id = excluded.method_id, active = 1, time_updated = excluded.time_updated
+    `);
+    if (copy.run(provider, credentialId).changes !== 1) throw new Error('The selected OAuth credential could not be copied.');
+    connection.exec('COMMIT');
   } finally { connection.close(); }
 }
 
@@ -72,6 +89,10 @@ export async function prepareOAuthRuntime({ executable, cwd, configPath, project
   if (sourceAccounts.filter(account => selectedOAuth(account, provider, credentialId)).length !== 1) {
     throw new Error('The selected OAuth credential was not found in standalone OpenCode. Reconnect it or select the correct account.');
   }
+  const sourcePath = (await readOpenCodeCommand({ executable, cwd, env: sourceEnv, args: ['debug', 'paths', 'db'] })).trim();
+  if (!path.isAbsolute(sourcePath) || (sourceDb && await fs.realpath(sourcePath) !== await fs.realpath(sourceDb))) {
+    throw new Error('OpenCode did not confirm the OAuth source database.');
+  }
   const identity = crypto.createHash('sha256').update(JSON.stringify([provider, credentialId])).digest('hex').slice(0, 24);
   const directory = path.dirname(projectStore);
   const db = path.join(directory, `oauth-${identity}.db`);
@@ -79,19 +100,15 @@ export async function prepareOAuthRuntime({ executable, cwd, configPath, project
   try {
     if (!(await fs.lstat(db)).isFile()) throw new Error('The OAuth runtime database must be a regular file.');
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const stagingDirectory = await fs.mkdtemp(path.join(directory, 'oauth-transfer-'));
-  const stagedDb = path.join(stagingDirectory, 'opencode.db');
-  try {
-    const stagingEnv = oauthEnvironment(stagedDb);
-    const targetEnv = oauthEnvironment(db);
-    await streamProviderCredentials({ executable, cwd, provider, sourceEnv, targetEnv: stagingEnv });
-    await isolateStagedCredential(stagedDb, provider, credentialId);
-    // Only the chosen OAuth credential can reach the durable runtime DB.
-    await streamProviderCredentials({ executable, cwd, provider, sourceEnv: stagingEnv, targetEnv });
-    await readOpenCodeCommand({ executable, cwd, env: targetEnv, args: ['--standalone', 'auth', 'switch', provider, credentialId] });
-    await verifyOAuthRuntime({ executable, cwd, db, provider, credentialId });
-    return db;
-  } finally { await fs.rm(stagingDirectory, { recursive: true, force: true }); }
+  const targetEnv = oauthEnvironment(db);
+  const targetAccounts = await readOpenCodeAuthAccounts({ executable, cwd, env: targetEnv, standalone: true });
+  if (targetAccounts.some(account => !selectedOAuth(account, provider, credentialId))) {
+    throw new Error('OpenCode did not confirm the selected OAuth credential as the only available connection.');
+  }
+  await copySelectedOAuth(sourcePath, db, provider, credentialId);
+  await readOpenCodeCommand({ executable, cwd, env: targetEnv, args: ['--standalone', 'auth', 'switch', provider, credentialId] });
+  await verifyOAuthRuntime({ executable, cwd, db, provider, credentialId });
+  return db;
 }
 
 async function main() {

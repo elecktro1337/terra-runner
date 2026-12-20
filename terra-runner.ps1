@@ -264,7 +264,16 @@ function Invoke-TerraOAuthTool([string]$Action, [string[]]$Paths) {
     $tool = Join-Path $ScriptDir 'node-ui/lib/oauth-runtime.mjs'
     $arguments = @('--no-warnings',$tool,$Action,$resolvedOpenCode,$activeOpenCodeAccount.provider,$activeOpenCodeAccount.credentialId) + $Paths
     try { return (Invoke-Cli 'node' $arguments $repo).Trim() }
-    catch { throw [TerraOAuthVerificationFailed]::new('OAuth verification failed. Confirm the selected account in standalone OpenCode and use Node.js 22.13 or later. No model was started for this attempt.') }
+    catch {
+        $reason = switch -Regex ($_.Exception.Message) {
+            'requires Node\.js 22\.13' { 'sqlite-unavailable'; break }
+            'not found in standalone OpenCode' { 'source-login-missing'; break }
+            'could not be copied|no such table|no such column|unable to open database' { 'credential-copy-failed'; break }
+            'only available connection|unexpected credential' { 'extra-connection'; break }
+            default { 'unconfirmed' }
+        }
+        throw [TerraOAuthVerificationFailed]::new("OAuth verification failed ($reason). No model was started for this attempt.")
+    }
 }
 function Get-Usage([string]$Executable, [string]$Directory, $Settings, [string]$Scope = 'day') {
     $usageArgs = if ($Scope -eq 'all') { @('stats','--all','--json') }

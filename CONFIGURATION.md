@@ -19,7 +19,7 @@ There is no global selected project or profile. Legacy `activeProjectId`, active
 
 Cloud profiles retain their source `authStoreId`. API profiles use the project's managed `opencode.db`. OAuth profiles use a separate database per project and credential under the same managed directory. The account picker reads the standalone source. An account visible only to the OpenCode background service must be reconnected in **System → OpenCode authentication storages** before Terra can use it.
 
-For OAuth, Terra uses OpenCode's standalone export and import with a temporary staging database. It removes the other copied rows from staging before importing the selected credential into the runtime database. The source accounts are untouched. The export stream goes directly between OpenCode processes. Terra's SQLite checks read credential IDs and active flags only. OAuth verification requires Node.js 22.13 or later with `node:sqlite`.
+For OAuth, Terra opens the OpenCode source database read-only and copies the selected OAuth credential directly into the private database in a SQLite transaction. The database engine transfers the stored value without returning it to Terra's JavaScript. No other credential is copied. OAuth verification requires Node.js 22.13 or later with `node:sqlite`.
 
 Before each model iteration, Terra checks that OpenCode reports the expected database and only the selected OAuth credential, with its active flag set. The worker uses `--standalone` and that same `OPENCODE_DB`. The runner excludes inherited OpenAI and OpenCode API keys from OAuth launches. Verification failure blocks launch. Authentication rejection or billable usage reported during an OAuth iteration terminates the run.
 
