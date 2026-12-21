@@ -20,6 +20,7 @@ export function formatDuration(seconds) {
 export function formatRunStopReason(reason) {
   if (reason === 'provider-region-restricted') return 'Provider denied access from the current region (HTTP 403). Check where OpenAI is available before retrying.';
   if (reason === 'project-git-recovery-check-failed') return 'The interrupted-work checkpoint failed the Git check. Run git diff --cached --check in the project for details.';
+  if (reason === 'iteration-limit-reached') return 'The configured Autopilot iteration limit was reached.';
   return reason;
 }
 export function elapsedSecondsSince(startedAt, now = Date.now()) {

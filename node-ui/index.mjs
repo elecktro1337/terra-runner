@@ -107,7 +107,8 @@ function showRunOverview(runs, settings, project, result) {
   const checkErrors = runs.reduce((total, run) => total + Number(run?.verificationCommandErrors || 0), 0);
   const toolErrors = runs.reduce((total, run) => total + Number(run?.toolErrors || 0), 0);
   const success = result.code === 0 && runs.every(run => Number(run?.exitCode ?? -1) === 0 && !run?.stoppedReason);
-  const stopReason = result.failureReason === 'project-git-recovery-check-failed' ? result.failureReason : summary.stoppedReason || result.failureReason;
+  const failureTakesPriority = result.failureReason === 'project-git-recovery-check-failed' || summary.stoppedReason === 'provider-quota-refresh-required';
+  const stopReason = result.stopReason || (failureTakesPriority ? result.failureReason : '') || summary.stoppedReason || result.failureReason;
   console.log(`\n${success ? chalk.green.bold('DEVELOPMENT RUN COMPLETE') : chalk.yellow.bold('DEVELOPMENT RUN FINISHED WITH WARNINGS')}`);
   console.log(rule);
   console.log(`  ${chalk.gray('Iterations')} ${runs.length} completed`);
@@ -180,6 +181,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
   let quotaPromptController = null;
   let runnerClosed = false;
   let failureReason = '';
+  let stopReason = '';
   let roadmapBlockers = [];
   let quotaNotice = '';
   const providerNotices = [];
@@ -242,6 +244,12 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
     process.stdin.on('data', onInput); process.on('SIGINT', onSigint);
   };
   const cleanupControls = () => { if (!interactive) return; process.stdin.off('data', onInput); process.off('SIGINT', onSigint); process.stdin.setRawMode?.(false); };
+  const showQuotaInputFailure = event => {
+    quotaNotice = chalk.yellow(event.resumeAfterMinutes
+      ? 'Quota input is unavailable. The runner will still apply the timeout and quota limits.'
+      : 'Quota input is unavailable. Update the profile in a separate Terra window or press S to stop.');
+    if (!liveAttached) console.log(`  ${quotaNotice}`);
+  };
   const requestFreshQuota = async event => {
     if (control || quotaPromptController || runnerClosed) return;
     const controller = new AbortController();
@@ -251,11 +259,11 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
     if (liveAttached) process.stdout.write('\x1b[?25h');
     try {
       const refreshed = await refreshSnapshotBeforeRun(settings, profile, event, controller.signal);
-      if (!refreshed && !runnerClosed && !controller.signal.aborted) await requestControl('stop');
+      if (!refreshed && !runnerClosed && !controller.signal.aborted) showQuotaInputFailure(event);
     } catch (error) {
       if (!runnerClosed && !controller.signal.aborted) {
-        if (error?.name !== 'ExitPromptError') providerNotices.push(chalk.yellow('The provider quota could not be refreshed.'));
-        await requestControl('stop');
+        if (error?.name === 'ExitPromptError') await requestControl('stop');
+        else showQuotaInputFailure(event);
       }
     } finally {
       quotaPromptController = null;
@@ -301,6 +309,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
                 iterationStarted = Date.now();
                 stage = 'Provider quota updated. Preparing next iteration';
                 checkpoint = '';
+                quotaPromptController?.abort();
               }
               if (event.type === 'provider-quota-refresh-deferred') {
                 iterationStarted = Date.now();
@@ -314,6 +323,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
                 providerNotices.push(chalk.yellow(`Autopilot stopped: ${event.reason}`));
               }
               if (event.type === 'runner-failed') failureReason = String(event.reason || '');
+              if (event.type === 'runner-finished') stopReason = String(event.reason || '');
               if (event.type === 'autopilot-queue') { roadmapBlockers = Array.isArray(event.blocked) ? event.blocked : []; }
               if (event.type === 'roadmap-package-applied') { checkpoint = `Roadmap package applied: ${event.packageId}`; }
               if (event.type === 'roadmap-package-rejected') providerNotices.push(chalk.yellow(`Roadmap package ${event.file} rejected. ${event.reason}`));
@@ -346,7 +356,7 @@ async function runWithTui(runnerArgs, settings, project, profile, mode, header) 
       child.once('close', async code => {
         runnerClosed = true; quotaPromptController?.abort();
         await quotaPrompt;
-        resolve({ code, stdout, stderr, failureReason });
+        resolve({ code, stdout, stderr, failureReason, stopReason });
       });
     });
     if (update) clearInterval(update); if (headerUpdate) clearInterval(headerUpdate); clearInterval(liveUpdate); cleanupControls(); if (liveAttached) process.stdout.off('resize', onResize); liveHeader.clear(); status.clear(); footer.clear(); if (liveAttached) process.stdout.write('\x1b[?25h'); clear();

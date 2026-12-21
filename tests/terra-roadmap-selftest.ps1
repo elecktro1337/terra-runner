@@ -53,6 +53,11 @@ $id = [regex]::Match($prompt, 'TERRA_SELECTED_TASK: (NTD-\d{4})').Groups[1].Valu
 if (-not $id) { throw 'Worker received no assignment.' }
 function Send([string]$Text) { @{type='text';part=@{text=$Text}} | ConvertTo-Json -Compress }
 Send "TERRA_SELECTED_TASK: $id"
+if ($id -in @('NTD-0008','NTD-0009')) {
+    Add-Content -LiteralPath 'partial-work.mjs' -Value "// Verified partial work for $id"
+    if ($id -eq 'NTD-0008') { Send "TERRA_TASK_DEFERRED: $id" }
+    exit 0
+}
 if ($Rest -contains 'plan') {
     if ($Rest -contains '--auto') { throw 'Planning must not auto-approve permissions.' }
     Send 'TERRA_PLAN_JSON: {"parentId":"NTD-0003","tasks":[{"id":"NTD-0005","title":"Verify the first result"},{"id":"NTD-0006","title":"Verify the second result","dependsOn":["NTD-0005"]}]}'
@@ -116,6 +121,29 @@ exit $LASTEXITCODE
     if ($LASTEXITCODE -or ($once -join "`n") -notmatch '"taskId":"NTD-0001"') { throw 'Explicit window permission did not enable the first task.' }
     if ((Git rev-parse HEAD) -ne (Git --git-dir $remote rev-parse refs/heads/work)) { throw 'Git origin did not receive the fixture commits.' }
     Write-Host 'PASS: blocked selection, live idempotent inbox, validated planning, and explicit interactive permission.'
+
+    [IO.File]::WriteAllText((Join-Path $repo 'NTD-ROADMAP.md'), @'
+- [ ] **NTD-0008** — Worker reports an unresolved prerequisite
+- [ ] **NTD-0009** — Makes partial progress without completion
+- [ ] **NTD-0010** — Independent completion
+'@)
+    Git add -- NTD-ROADMAP.md
+    Git commit -qm 'test: add deferral and partial-progress fixtures'
+    Git push -q origin work
+    $cfg.execution.maxConsecutiveUncompletedImplementationIterations = 2
+    [IO.File]::WriteAllText($configPath,($cfg | ConvertTo-Json -Depth 20))
+    $runOutput = & $pwsh @(RunnerArgs @('-Continuous','-MaxIterations','4'))
+    if ($LASTEXITCODE) { throw 'Autopilot failed during the deferral fixture.' }
+    $events = @($runOutput | Where-Object { $_.StartsWith('__TERRA_UI__') } | ForEach-Object {
+        $_.Substring('__TERRA_UI__'.Length) | ConvertFrom-Json -AsHashtable
+    })
+    $assignments = @($events | Where-Object { $_['type'] -eq 'iteration-started' } | ForEach-Object { $_['taskId'] })
+    if (($assignments -join ',') -cne 'NTD-0008,NTD-0009,NTD-0009,NTD-0010') { throw "Unexpected assignment sequence: $assignments" }
+    $checkpoint = Get-Content -LiteralPath (Join-Path $repo 'partial-work.mjs')
+    if ($checkpoint.Count -ne 3 -or ((Git log -1 --format=%s) -ne 'test: finish NTD-0010')) {
+        throw 'Expected three saved checkpoints followed by the independent task.'
+    }
+    Write-Host 'PASS: worker deferrals and the per-task partial progress limit free the queue for the next task.'
 } finally {
     if ($null -ne $child) {
         if (-not $child.HasExited) { $child.Kill($true); [void]$child.WaitForExit(5000) }

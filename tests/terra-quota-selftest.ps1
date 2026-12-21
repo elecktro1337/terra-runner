@@ -31,7 +31,7 @@ function Start-FixtureRunner([bool]$Interactive, [string]$Instance = '') {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $maxIterations = if ($Scenario -eq 'OAuthRegionRestricted') { '2' } else { '1' }
+    $maxIterations = if ($Scenario -in @('OAuthRegionRestricted','Timeout')) { '2' } else { '1' }
     $arguments = @('-NoProfile','-File',$runnerPath,'-Project','quota-test','-Config',$configPath,'-Continuous','-MaxIterations',$maxIterations,'-UiEvents')
     if ($Instance) { $arguments += @('-InstanceId',$Instance) } else { $arguments += @('-ProfileId','mock-profile') }
     if ($Interactive) { $arguments += '-PromptForQuotaRefresh' }
@@ -40,6 +40,7 @@ function Start-FixtureRunner([bool]$Interactive, [string]$Instance = '') {
     $info.Environment['TERRA_QUOTA_FIXTURE_MARKER'] = Join-Path $root 'wait-once'
     $info.Environment['TERRA_MOCK_SOURCE_DB'] = Join-Path $root 'source.db'
     if ($Scenario -eq 'RecoveryCheck') { $info.Environment['TERRA_QUOTA_FIXTURE_DIRTY'] = '1' }
+    if ($Scenario -eq 'Timeout') { $info.Environment['TERRA_QUOTA_FIXTURE_FINISH_FIRST'] = '1' }
     if ($Scenario -eq 'OAuthRejected') { $info.Environment['TERRA_MOCK_OAUTH_SWITCH_NOOP'] = '1' }
     if ($Scenario -eq 'OAuthBilled') { $info.Environment['TERRA_MOCK_OAUTH_BILLED'] = '1' }
     if ($Scenario -eq 'OAuthRegionRestricted') { $info.Environment['TERRA_QUOTA_FIXTURE_REGION_RESTRICTED'] = '1' }
@@ -52,6 +53,9 @@ try {
     Run-Git @('-C',$repo,'config','user.email','terra-quota@example.invalid')
     Run-Git @('-C',$repo,'config','user.name','Terra Quota Fixture')
     [IO.File]::WriteAllText((Join-Path $repo 'NTD-ROADMAP.md'),'- [ ] **NTD-0001 [P0]** — Complete after quota renewal')
+    if ($Scenario -eq 'Timeout') {
+        [IO.File]::AppendAllText((Join-Path $repo 'NTD-ROADMAP.md'), [Environment]::NewLine + '- [ ] **NTD-0002 [P0]** — Complete after an unanswered quota prompt')
+    }
     [IO.File]::WriteAllText((Join-Path $repo 'NTD-PROGRESS.md'),'# Progress')
     [IO.File]::WriteAllText((Join-Path $repo 'PROJECT-INSTRUCTIONS.md'),'# Offline fixture rules')
     Run-Git @('-C',$repo,'add','.')
@@ -75,6 +79,15 @@ if ($Rest -contains 'run' -and $Rest -notcontains '--help' -and -not [IO.File]::
         [IO.File]::WriteAllText((Join-Path $PWD 'interrupted.txt'), 'unfinished work ' + [Environment]::NewLine)
     }
     '{"type":"text","part":{"text":"TERRA_SELECTED_TASK: NTD-0001"}}'
+    if ($env:TERRA_QUOTA_FIXTURE_FINISH_FIRST -eq '1') {
+        Start-Sleep -Seconds 15
+        $roadmap = Join-Path $PWD 'NTD-ROADMAP.md'
+        [IO.File]::WriteAllText($roadmap, ([IO.File]::ReadAllText($roadmap).Replace('- [ ] **NTD-0001', '- [x] **NTD-0001')))
+        git add -- NTD-ROADMAP.md
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        git commit -qm 'test: complete the iteration across the quota deadline'
+        exit $LASTEXITCODE
+    }
     Start-Sleep -Seconds 25
     exit 4
 }
@@ -196,7 +209,7 @@ exit $LASTEXITCODE
             if ($requests -gt 2) { throw 'Unexpected repeat quota prompt.' }
             if ($Scenario -eq 'Timeout' -and $requests -eq 2) { continue }
             if ($Scenario -eq 'Threshold' -and $requests -eq 2) { Start-Sleep -Seconds 3 }
-            $quota.remaining = if ($Scenario -eq 'Threshold' -and $requests -eq 1) { 50 } else { 72 }
+            $quota.remaining = if ($Scenario -ne 'Timeout' -and $requests -eq 1) { 50 } else { 72 }
             $quota.observedAt = [DateTimeOffset]::UtcNow.ToString('o')
             Save-FixtureConfig
         }
@@ -223,7 +236,12 @@ exit $LASTEXITCODE
     $actualTypes = @($types | Where-Object { $_ -in ($expectedTypes + 'provider-quota-refresh-deferred') })
     if (($actualTypes -join ',') -cne ($expectedTypes -join ',')) { throw "Unexpected event sequence: $($actualTypes -join ', ')" }
     $runs = @($events | Where-Object type -eq 'iteration-finished')
-    if ($requests -ne 2 -or $runs[0].stoppedReason -ne 'provider-quota-refresh-required' -or
+    if ($Scenario -eq 'Timeout') {
+        if ($requests -ne 2 -or $runs[0].stoppedReason -or $runs[0].completedTaskIds -notcontains 'NTD-0001' -or
+            $runs[1].completedTaskIds -notcontains 'NTD-0002' -or $runs[1].iteration -ne 2) {
+            throw 'An eligible active worker must finish before the quota prompt, then the timeout must allow the next iteration.'
+        }
+    } elseif ($requests -ne 2 -or $runs[0].stoppedReason -ne 'provider-quota-refresh-required' -or
         $runs[1].completedTaskIds -notcontains 'NTD-0001' -or $runs[1].iteration -ne 1) {
         throw 'An expired quota must retry the interrupted iteration without consuming the one-iteration limit.'
     }

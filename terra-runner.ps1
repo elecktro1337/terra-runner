@@ -1007,7 +1007,7 @@ function Get-OpenCodeUsageKind($Config) {
 function New-ZeroUsage([string]$Scope) {
     return [pscustomobject]@{ Scope=$Scope; Day=(Get-Date).ToString('yyyy-MM-dd'); CostUSD=0.0; Tokens=0.0; CheckedAt=(Get-Date).ToString('o') }
 }
-function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Directory = '', $Budget = $null) {
+function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Directory = '', $Budget = $null, [switch]$FinishActiveIteration) {
     $quota = Read-Member $Account 'quota'
     if ($null -eq $quota -or -not [bool](Read-Member $quota 'configured')) {
         throw [TerraQuotaRefreshRequired]::new('Provider quota has no current observation. Enter a fresh observation before development.')
@@ -1021,7 +1021,7 @@ function Get-QuotaSnapshot($Account, [string]$Executable = '', [string]$Director
     $now = [DateTimeOffset]::UtcNow
     $age = ($now - $observed).TotalMinutes
     $unit = [string](Read-Member $quota 'unit')
-    $refreshDeferred = $unit -eq 'percent' -and $now -lt $script:quotaRefreshDeferredUntil
+    $refreshDeferred = $unit -eq 'percent' -and ($FinishActiveIteration -or $now -lt $script:quotaRefreshDeferredUntil)
     if ($age -lt -2 -or ($age -gt $maxAge -and -not $refreshDeferred)) { throw [TerraQuotaRefreshRequired]::new("Provider snapshot is stale ($([Math]::Round($age,1)) minutes). Enter a fresh observation before development.") }
     $allTime = New-ZeroUsage 'all'; $reportedRemaining = $remaining; $estimatedSpend = $null
     if ([bool](Read-Member $quota 'trackOpenCodeCosts')) {
@@ -1178,11 +1178,11 @@ function Set-BalanceSnapshot([string]$File, [double]$Amount, $Usage, [bool]$Over
         observedAt=(Get-Date).ToString('o'); accounting='estimated-from-local-opencode-all-time'
     })
 }
-function Get-BudgetSnapshot([string]$Executable, [string]$Directory, $Budget, [string]$Root) {
+function Get-BudgetSnapshot([string]$Executable, [string]$Directory, $Budget, [string]$Root, [switch]$FinishActiveIteration) {
     $account = Get-ActiveOpenCodeAccount $cfg
     $kind = Get-OpenCodeUsageKind $cfg
     if ($kind -eq 'quota' -and $SkipProviderSnapshotGuard) { return (New-UnlimitedSnapshot) }
-    if ($kind -eq 'quota') { return (Get-QuotaSnapshot $account $Executable $Directory $Budget) }
+    if ($kind -eq 'quota') { return (Get-QuotaSnapshot $account $Executable $Directory $Budget -FinishActiveIteration:$FinishActiveIteration) }
     if ($kind -eq 'oauth') { return (New-OAuthSnapshot) }
     if ($kind -eq 'unlimited') { return (New-UnlimitedSnapshot) }
     if ($kind -eq 'local') { return (New-LocalSnapshot) }
@@ -1830,6 +1830,8 @@ try {
     $uncompletedImplementationIterations = 0
     $transientProviderRetryCount = 0
     $autopilotState = if ($Continuous) { Get-AutopilotState $projectData } else { $null }
+    $taskHolds = @{}
+    $partialIterations = @{}
     $activeChild = $null
     for ($i = 1; $i -le $maxCycles; $i++) {
         if (Test-Path -LiteralPath $stopPath) { Write-Host 'STOP detected; exiting after previous iteration.'; break }
@@ -1871,18 +1873,21 @@ try {
         }
         $availability = Get-TerraRoadmapAvailability $map $AllowInteractiveTasks
         $pending = Count-Pending $roadmap $taskIdPattern
-        $autopilotTasks = $availability.Ready
+        $autopilotTasks = @($availability.Ready | Where-Object { -not $taskHolds.ContainsKey($_.Id) })
         $autopilotQueue = if ($Continuous) { Get-AutopilotQueueStatus $autopilotTasks $autopilotState } else { $null }
         $plannedTask = if ($Continuous) { Get-AutopilotTask $autopilotTasks $autopilotState } else { $autopilotTasks | Select-Object -First 1 }
         if ($null -eq $plannedTask) {
-            $reason = if ($availability.Blocked.Count) { $availability.Blocked -join '; ' }
+            $blocked = @($availability.Blocked) + @($availability.Ready | ForEach-Object {
+                if ($taskHolds.ContainsKey($_.Id)) { "$($_.Id): $($taskHolds[$_.Id])" }
+            })
+            $reason = if ($blocked.Count) { $blocked -join '; ' }
                 elseif ($autopilotTasks.Count) { 'Eligible tasks are cooling down or recovering' }
                 elseif ($pending) { 'No pending checkbox has a selectable roadmap ID' }
                 elseif ($Continuous) { 'Roadmap complete; waiting for new tasks in the project inbox' }
                 else { 'Roadmap complete' }
             if (-not $Continuous) { Write-Host $reason; Write-UiEvent 'no-actionable-task' @{ pending=$pending; reason=$reason }; break }
             $waitSeconds = [Math]::Min(5,(Get-AutopilotWaitSeconds $autopilotTasks $autopilotState))
-            Write-UiEvent 'autopilot-queue' @{ ready=$autopilotQueue.ready; active=$autopilotQueue.active; cooldown=$autopilotQueue.cooldown; recovering=$autopilotQueue.recovering; blocked=@($availability.Blocked); nextAttemptSeconds=$waitSeconds }
+            Write-UiEvent 'autopilot-queue' @{ ready=$autopilotQueue.ready; active=$autopilotQueue.active; cooldown=$autopilotQueue.cooldown; recovering=$autopilotQueue.recovering; blocked=$blocked; nextAttemptSeconds=$waitSeconds }
             if (Wait-AutopilotDelay $waitSeconds $stopPath $abortPath $reason) { break }
             $i--
             continue
@@ -1941,6 +1946,8 @@ try {
         Show-IterationProgress $i $maxCycles ([timespan]::Zero) ([double]$cfg.execution.maxIterationMinutes) $pending
         $termination = ''
         $exitCode = -1
+        $finishWithLastQuota = $PromptForQuotaRefresh -and $Continuous -and $usageBefore.Kind -eq 'quota' -and
+            $usageBefore.QuotaUnit -eq 'percent' -and $usageBefore.QuotaReportedRemaining -gt 50 -and $usageBefore.QuotaReportedRemaining -le 100
         $child = $null
         try {
             $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -1976,7 +1983,7 @@ try {
                 if ($size -gt ([double]$cfg.execution.maxRawLogMiB * 1MB)) { $termination = 'raw-log-size-limit'; break }
                 if ($oauthRun -and (Test-OAuthWorkerCharge $eventsPath)) { $termination = 'oauth-unexpected-billed-usage'; break }
                 if ($limitsEnabled) { try {
-                    $liveUsage = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot
+                    $liveUsage = Get-BudgetSnapshot $openCode $repo $profileBudget $logRoot -FinishActiveIteration:$finishWithLastQuota
                     $liveBlock = Get-BudgetStopReason $liveUsage $profileBudget $true
                     if ($liveBlock) { $termination = "budget-emergency-stop: $liveBlock"; break }
                 } catch [TerraQuotaRefreshRequired] {
@@ -2175,17 +2182,33 @@ try {
         $autopilotDelay = 0
         if ($Continuous) {
             $completedAssignedTask = @($completedIds) -contains $plannedTask.Id
+            $agentDeferredTask = -not $termination -and $exitCode -eq 0 -and
+                -not $autopilotSelectionMismatch -and (Get-WorkerRoadmapMessage $eventsPath 'TERRA_TASK_DEFERRED') -ceq $plannedTask.Id
+            $partialProgress = -not $termination -and -not $autopilotSelectionMismatch -and
+                -not $autopilotUnexpectedCompletion -and $implementationProgressNow
             if ($completedAssignedTask -or $planSaved) {
                 Clear-AutopilotTask $autopilotState $plannedTask.Id
+                $partialIterations.Remove($plannedTask.Id)
             } elseif ($planRequested) {
                 Set-AutopilotTaskActive $autopilotState $plannedTask.Id
                 $autopilotState['tasks'][$plannedTask.Id]['planRequested'] = $true
             } elseif ($termination -eq 'provider-quota-refresh-required') {
                 Set-AutopilotTaskActive $autopilotState $plannedTask.Id
-            } elseif (-not $autopilotSelectionMismatch -and -not $autopilotUnexpectedCompletion -and $implementationProgressNow -and $uncompletedImplementationIterations -lt $maxUncompletedImplementationIterations) {
-                Set-AutopilotTaskActive $autopilotState $plannedTask.Id
+            } elseif ($agentDeferredTask -or $partialProgress) {
+                if ($partialProgress) { $partialIterations[$plannedTask.Id] = 1 + [int]$partialIterations[$plannedTask.Id] }
+                $holdReason = if ($agentDeferredTask) { 'worker deferred the task for this run' }
+                    elseif ($partialIterations[$plannedTask.Id] -ge $maxUncompletedImplementationIterations) { 'partial implementation limit reached for this run' }
+                    else { '' }
+                if ($holdReason) {
+                    $taskHolds[$plannedTask.Id] = $holdReason
+                    Clear-AutopilotTask $autopilotState $plannedTask.Id
+                    $autopilotDeferred = $true
+                    Write-UiEvent 'autopilot-task-deferred' @{ taskId=$plannedTask.Id; reason=$holdReason }
+                } else {
+                    Set-AutopilotTaskActive $autopilotState $plannedTask.Id
+                }
             } else {
-                $deferReason = if ($termination) { $termination } elseif ($planRejection) { $planRejection } elseif ($autopilotSelectionMismatch) { 'selected-task-marker-missing-or-mismatched' } elseif ($autopilotUnexpectedCompletion) { 'completed-a-task-outside-runner-assignment' } elseif ($docsOnlyNow) { 'documentation-only-result' } elseif ($noTasksReported) { 'worker-reported-no-actionable-task' } elseif ($implementationProgressNow) { 'partial-implementation-window-exhausted' } else { 'no-verified-task-progress' }
+                $deferReason = if ($termination) { $termination } elseif ($planRejection) { $planRejection } elseif ($autopilotSelectionMismatch) { 'selected-task-marker-missing-or-mismatched' } elseif ($autopilotUnexpectedCompletion) { 'completed-a-task-outside-runner-assignment' } elseif ($docsOnlyNow) { 'documentation-only-result' } elseif ($noTasksReported) { 'worker-reported-no-actionable-task' } else { 'no-verified-task-progress' }
                 $autopilotDelay = if ($termination) { Set-AutopilotTaskRecovering $autopilotState $plannedTask.Id $deferReason } else { Set-AutopilotTaskCooldown $autopilotState $plannedTask.Id $deferReason }
                 if ($planningIteration) { $autopilotState['tasks'][$plannedTask.Id]['planRequested'] = $true }
                 $autopilotDeferred = $true
@@ -2327,7 +2350,11 @@ try {
             continue
         }
         if ($null -eq $transientProviderFailure) { $transientProviderRetryCount = 0 }
-        if ($Continuous -and $quotaExpiredAfterWorker -and -not $termination -and $exitCode -eq 0) { continue }
+        if ($Continuous -and $quotaExpiredAfterWorker -and -not $termination -and $exitCode -eq 0) {
+            if ($PromptForQuotaRefresh -and $i -lt $maxCycles -and $summary.pendingAfter -gt 0 -and
+                $null -eq (Wait-ForQuotaRefresh $usageError)) { break }
+            continue
+        }
         if ($Continuous -and -not $transientNetworkFailure -and -not $providerRetryIsSafe -and ($termination -or $exitCode -ne 0 -or $usageError)) {
             if ($termination -in @('manual-stop','manual-abort')) { break }
             if (-not $autopilotDeferred) {
@@ -2347,6 +2374,9 @@ try {
         }
         if ($i -lt $maxCycles) { Start-Sleep -Seconds ([int]$cfg.execution.pauseBetweenIterationsSeconds) }
     }
+    if ($Continuous -and $i -gt $maxCycles) { Write-UiEvent 'runner-finished' @{ reason='iteration-limit-reached' } }
+    elseif (Test-Path -LiteralPath $abortPath) { Write-UiEvent 'runner-finished' @{ reason='manual-abort' } }
+    elseif (Test-Path -LiteralPath $stopPath) { Write-UiEvent 'runner-finished' @{ reason='manual-stop' } }
     Write-Host "Terra Runner finished. Project logs: $logsPath"
 }
 catch {
